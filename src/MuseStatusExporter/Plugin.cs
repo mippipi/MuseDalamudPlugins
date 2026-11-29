@@ -249,6 +249,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
     [PluginService] internal static ICondition Condition { get; private set; } = null!;
     [PluginService] internal static IGameInteropProvider GameInteropProvider { get; private set; } = null!;
+    [PluginService] internal static ISigScanner SigScanner { get; private set; } = null!;
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -447,6 +448,24 @@ public sealed class Plugin : IDalamudPlugin
     private unsafe delegate void SignboardReadPacketDelegate(AgentHousingSignboard* thisPtr, HousingSignboardPacket* packet);
 
     private Hook<SignboardReadPacketDelegate>? signboardHook;
+
+    // Placard sale-info capture (v1.28.0), following PaissaHouse's
+    // approach: the game function that applies an unowned plot
+    // placard's sale info is located from a movups signature inside
+    // it (function start = signature address - 0xA8). The sale-info
+    // block carries the purchase type, the lottery phase (entry /
+    // results / unavailable), the phase end time and the entry
+    // count. The block also has unmapped fields that may hold the
+    // player's own entry number and the winning number; the raw
+    // block is exported as hex until real-machine captures identify
+    // them (the same staged approach as the folklore diagnostic).
+    private unsafe delegate void PlacardSaleInfoDelegate(void* agentBase, byte housingType, ushort territoryTypeId, byte wardId, byte plotId, short apartmentNumber, nint placardSaleInfoPtr, long a8);
+
+    private Hook<PlacardSaleInfoDelegate>? placardSaleInfoHook;
+    private readonly object lotteryLock = new();
+
+    private const string PlacardSaleInfoSignature = "41 0F 10 06 0F 11 43 48 41 0F 10 4E 10 0F 11 4B 58";
+
     private readonly object fateAchievementLock = new();
     private readonly Dictionary<uint, (uint Current, uint Max)> fateAchievementProgress = new();
     private readonly Dictionary<uint, string> fateZoneNameCache = new();
@@ -545,6 +564,8 @@ public sealed class Plugin : IDalamudPlugin
         SetupAchievementProgressHook();
         if (configuration.LearnHousingOwnership)
             SetupSignboardHook();
+        if (configuration.ExportHousingLottery)
+            SetupPlacardSaleInfoHook();
 
         // A plugin (re)load while already logged in never sees OnLogin,
         // so request the login summary here as well (v1.15.0).
@@ -601,6 +622,107 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
+    private unsafe void SetupPlacardSaleInfoHook()
+    {
+        try
+        {
+            if (SigScanner.TryScanText(PlacardSaleInfoSignature, out var movupsAddress))
+            {
+                placardSaleInfoHook = GameInteropProvider.HookFromAddress<PlacardSaleInfoDelegate>(
+                    movupsAddress - 0xA8, OnPlacardSaleInfo);
+                placardSaleInfoHook.Enable();
+            }
+            else
+            {
+                Log.Warning("The placard sale-info signature was not found; housing lottery capture is disabled.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to hook the placard sale-info handler; housing lottery capture is disabled.");
+            placardSaleInfoHook = null;
+        }
+    }
+
+    private unsafe void OnPlacardSaleInfo(void* agentBase, byte housingType, ushort territoryTypeId, byte wardId, byte plotId, short apartmentNumber, nint placardSaleInfoPtr, long a8)
+    {
+        placardSaleInfoHook!.Original(agentBase, housingType, territoryTypeId, wardId, plotId, apartmentNumber, placardSaleInfoPtr, a8);
+
+        try
+        {
+            CapturePlacardSaleInfo(housingType, territoryTypeId, wardId, plotId, placardSaleInfoPtr);
+        }
+        catch
+        {
+            // Capture is best-effort; never break the game function.
+        }
+    }
+
+    private unsafe void CapturePlacardSaleInfo(byte housingType, ushort territoryTypeId, byte wardId, byte plotId, nint placardSaleInfoPtr)
+    {
+        // Only unowned plots carry sale info (PaissaHouse HousingType:
+        // OwnedHouse = 0, UnownedHouse = 1, FreeCompanyApartment = 2,
+        // Apartment = 3).
+        if (housingType != 1 || placardSaleInfoPtr == nint.Zero)
+            return;
+
+        var player = ObjectTable.LocalPlayer;
+        if (player == null)
+            return;
+
+        // Sale-info block layout (PaissaHouse PlacardSaleInfo):
+        //   +0x00 purchase type, +0x01 tenant type, +0x02 availability,
+        //   +0x08 phase end (unix seconds), +0x10 entry count,
+        //   the rest is unmapped; 48 bytes are kept as raw hex.
+        var buffer = new ReadOnlySpan<byte>((byte*)placardSaleInfoPtr, 48).ToArray();
+
+        var world = DalamudPlayerState.CurrentWorld.ValueNullable;
+        var observation = new HousingLotteryObservation
+        {
+            Character = player.Name.TextValue,
+            World = world?.Name.ExtractText() ?? ResolveWorldName(player.HomeWorld.RowId),
+            WorldId = world?.RowId ?? player.HomeWorld.RowId,
+            TerritoryTypeId = territoryTypeId,
+            Ward = wardId,
+            Plot = plotId,
+            PurchaseType = buffer[0],
+            TenantType = buffer[1],
+            Availability = buffer[2],
+            PhaseEndsAtUnix = BitConverter.ToUInt32(buffer, 8),
+            EntryCount = BitConverter.ToUInt32(buffer, 16),
+            RawHex = Convert.ToHexString(buffer),
+            ObservedAt = DateTimeOffset.Now.ToString("yyyy-MM-ddTHH:mm:sszzz"),
+        };
+
+        lock (lotteryLock)
+        {
+            var list = configuration.HousingLotteryObservations;
+            var existing = list.FirstOrDefault(o => o.Character == observation.Character
+                && o.World == observation.World
+                && o.TerritoryTypeId == observation.TerritoryTypeId
+                && o.Ward == observation.Ward
+                && o.Plot == observation.Plot);
+            if (existing != null)
+            {
+                if (existing.PurchaseType == observation.PurchaseType
+                    && existing.TenantType == observation.TenantType
+                    && existing.Availability == observation.Availability
+                    && existing.PhaseEndsAtUnix == observation.PhaseEndsAtUnix
+                    && existing.EntryCount == observation.EntryCount
+                    && existing.RawHex == observation.RawHex)
+                    return;
+                list.Remove(existing);
+            }
+
+            list.Add(observation);
+
+            // Keep the store small: at most 50 observations, oldest out first.
+            while (list.Count > 50)
+                list.RemoveAt(0);
+            configuration.Save();
+        }
+    }
+
     public void Dispose()
     {
         PluginInterface.UiBuilder.Draw -= windowSystem.Draw;
@@ -627,6 +749,10 @@ public sealed class Plugin : IDalamudPlugin
         signboardHook?.Disable();
         signboardHook?.Dispose();
         signboardHook = null;
+
+        placardSaleInfoHook?.Disable();
+        placardSaleInfoHook?.Dispose();
+        placardSaleInfoHook = null;
     }
 
     private void OnLogin()
@@ -2349,7 +2475,66 @@ public sealed class Plugin : IDalamudPlugin
             Log.Warning(ex, "Failed to read Beastmaster progress.");
         }
 
+        // ---- Housing lottery placard observations (v1.28.0) -------------------------
+        try
+        {
+            if (configuration.ExportHousingLottery)
+                snapshot.HousingLottery = BuildHousingLottery(snapshot.Character, snapshot.World);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to read housing lottery placard observations.");
+        }
+
         return snapshot;
+    }
+
+    /// <summary>
+    /// Housing lottery placard observations captured by the sale-info
+    /// hook for this character (v1.28.0); null when nothing has been
+    /// captured yet. Observations persist in the plugin configuration,
+    /// so a plot seen during the entry period stays on record after a
+    /// restart until a newer view of the same placard replaces it.
+    /// </summary>
+    private List<HousingLotteryEntry>? BuildHousingLottery(string character, string world)
+    {
+        List<HousingLotteryObservation> mine;
+        lock (lotteryLock)
+        {
+            mine = configuration.HousingLotteryObservations
+                .Where(o => o.Character == character && o.World == world)
+                .ToList();
+        }
+
+        if (mine.Count == 0)
+            return null;
+
+        var sheet = DataManager.GetExcelSheet<TerritoryType>();
+        return mine.Select(o =>
+        {
+            string? district = null;
+            if (sheet != null && sheet.TryGetRow((uint)o.TerritoryTypeId, out var row) && row.PlaceName.IsValid)
+                district = row.PlaceName.Value.Name.ExtractText();
+
+            return new HousingLotteryEntry
+            {
+                World = o.World,
+                WorldId = o.WorldId,
+                TerritoryTypeId = o.TerritoryTypeId,
+                District = district,
+                Ward = o.Ward + 1,
+                Plot = o.Plot + 1,
+                PurchaseType = o.PurchaseType switch { 1 => "FCFS", 2 => "Lottery", _ => "Unavailable" },
+                TenantType = o.TenantType switch { 1 => "FreeCompany", 2 => "Personal", _ => "Unknown" },
+                Availability = o.Availability switch { 1 => "Available", 2 => "InResultsPeriod", _ => "Unavailable" },
+                PhaseEndsAt = o.PhaseEndsAtUnix == 0
+                    ? null
+                    : DateTimeOffset.FromUnixTimeSeconds(o.PhaseEndsAtUnix).ToLocalTime().ToString("yyyy-MM-ddTHH:mm:sszzz"),
+                EntryCount = o.EntryCount,
+                RawHex = o.RawHex,
+                ObservedAt = o.ObservedAt,
+            };
+        }).ToList();
     }
 
     /// <summary>
@@ -4986,6 +5171,48 @@ public sealed class Plugin : IDalamudPlugin
         public List<MasterBookEntry>? MasterBooks { get; set; }
         public List<TrustMemberEntry>? Trust { get; set; }
         public BeastmasterData? Beastmaster { get; set; }
+        public List<HousingLotteryEntry>? HousingLottery { get; set; }
+    }
+
+    public sealed class HousingLotteryEntry
+    {
+        /// <summary>World the placard was viewed on.</summary>
+        public string World { get; set; } = string.Empty;
+
+        public uint WorldId { get; set; }
+
+        /// <summary>TerritoryType row id of the residential district.</summary>
+        public int TerritoryTypeId { get; set; }
+
+        /// <summary>Residential district (place) name in the game client's language; null when it cannot be resolved.</summary>
+        public string? District { get; set; }
+
+        /// <summary>Ward number, 1-based as shown in game.</summary>
+        public int Ward { get; set; }
+
+        /// <summary>Plot number, 1-based as shown in game.</summary>
+        public int Plot { get; set; }
+
+        /// <summary>Purchase type name: Unavailable / FCFS / Lottery.</summary>
+        public string PurchaseType { get; set; } = string.Empty;
+
+        /// <summary>Tenant type name: FreeCompany / Personal / Unknown.</summary>
+        public string TenantType { get; set; } = string.Empty;
+
+        /// <summary>Lottery phase name: Available (entry period) / InResultsPeriod / Unavailable.</summary>
+        public string Availability { get; set; } = string.Empty;
+
+        /// <summary>When the current phase ends, local time ISO 8601; null when the game reported 0.</summary>
+        public string? PhaseEndsAt { get; set; }
+
+        /// <summary>Number of lottery entries on the plot at capture time.</summary>
+        public uint EntryCount { get; set; }
+
+        /// <summary>Raw sale-info block (48 bytes, hex), kept until the unmapped fields (own entry number / winning number) are identified against real-machine captures.</summary>
+        public string RawHex { get; set; } = string.Empty;
+
+        /// <summary>When this observation was captured, local time ISO 8601.</summary>
+        public string ObservedAt { get; set; } = string.Empty;
     }
 
     public sealed class LocationData

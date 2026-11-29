@@ -327,6 +327,7 @@ public sealed class ReportWindow : Window
             (L("伝承録", "Folklore Tomes"), BuildFolkloreLines(snapshot)),
             (L("秘伝書", "Master Recipe Books"), BuildMasterBookLines(snapshot)),
             (L("魔獣使い", "Beastmaster"), BuildBeastmasterLines(snapshot)),
+            (L("ハウス抽選", "Housing Lottery"), BuildHousingLotteryLines(snapshot)),
         };
     }
 
@@ -707,6 +708,30 @@ public sealed class ReportWindow : Window
         return pet.Unlocked
             ? name
             : L($"{name}（未解放）", $"{name} (locked)");
+    }
+
+    private List<string> BuildHousingLotteryLines(Plugin.Snapshot snapshot)
+    {
+        if (snapshot.HousingLottery == null || snapshot.HousingLottery.Count == 0)
+            return NoData();
+        var lines = new List<string>();
+        foreach (var e in snapshot.HousingLottery)
+        {
+            var phase = e.Availability switch
+            {
+                "Available" => L("応募受付中", "Entry period"),
+                "InResultsPeriod" => L("結果発表中", "Results period"),
+                _ => L("販売なし", "Unavailable"),
+            };
+            var until = e.PhaseEndsAt == null
+                ? string.Empty
+                : L($"（〜{e.PhaseEndsAt}）", $" (until {e.PhaseEndsAt})");
+            lines.Add(L(
+                $"{e.District} 第{e.Ward}区{e.Plot}番地：{phase}、応募{e.EntryCount}件{until}",
+                $"{e.District} Ward {e.Ward} Plot {e.Plot}: {phase}, {e.EntryCount} entries{until}"));
+        }
+
+        return lines;
     }
 
     private List<string> BuildFolkloreLines(Plugin.Snapshot snapshot)

@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using Dalamud.Configuration;
 
 namespace MuseStatusExporter;
@@ -122,5 +123,35 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Include Beastmaster progress (which beasts/pets have been unlocked) in the snapshot (v1.27.0).</summary>
     public bool ExportBeastmaster { get; set; } = true;
 
+    /// <summary>Record the lottery state of unowned plots (purchase type, entry/results phase, phase end, entry count) whenever their placard is viewed, and include the observations in the snapshot (v1.28.0, PaissaHouse-style placard sale-info hook).</summary>
+    public bool ExportHousingLottery { get; set; } = true;
+
+    /// <summary>Latest placard sale-info observation per plot, captured by the housing lottery hook (v1.28.0). Persisted here so an entry seen during the entry period survives restarts until a newer view of the same placard replaces it.</summary>
+    public List<HousingLotteryObservation> HousingLotteryObservations { get; set; } = [];
+
     public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
+}
+
+/// <summary>
+/// One placard sale-info observation for an unowned plot (v1.28.0).
+/// Ward and Plot are stored 0-based, exactly as the game reports them.
+/// RawHex keeps the whole 48-byte sale-info block: the block has
+/// unmapped fields that may hold the player's own entry number and
+/// the winning number, to be identified against real-machine captures.
+/// </summary>
+public sealed class HousingLotteryObservation
+{
+    public string Character { get; set; } = string.Empty;
+    public string World { get; set; } = string.Empty;
+    public uint WorldId { get; set; }
+    public int TerritoryTypeId { get; set; }
+    public int Ward { get; set; }
+    public int Plot { get; set; }
+    public int PurchaseType { get; set; }
+    public int TenantType { get; set; }
+    public int Availability { get; set; }
+    public uint PhaseEndsAtUnix { get; set; }
+    public uint EntryCount { get; set; }
+    public string RawHex { get; set; } = string.Empty;
+    public string ObservedAt { get; set; } = string.Empty;
 }
