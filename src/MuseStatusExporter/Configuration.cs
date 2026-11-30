@@ -173,10 +173,25 @@ public sealed class ContentsInfoDetailDump
 {
     public string Addon { get; set; } = string.Empty;
     public string ScanNote { get; set; } = string.Empty;
+    public List<ContentsInfoAddonProbe> Probes { get; set; } = [];
     public string Character { get; set; } = string.Empty;
     public string World { get; set; } = string.Empty;
     public string CapturedAt { get; set; } = string.Empty;
     public string Signature { get; set; } = string.Empty;
+    public int ValueCount { get; set; }
+    public List<string> Values { get; set; } = [];
+    public List<string> Texts { get; set; } = [];
+}
+
+/// <summary>
+/// Raw probe of one addon (v1.29.4): its non-default AtkValues read
+/// directly from the addon's value array ("index:Type:value", Type is
+/// the AtkValueType name), its total value count, and the texts found
+/// by the node-tree walk.
+/// </summary>
+public sealed class ContentsInfoAddonProbe
+{
+    public string Name { get; set; } = string.Empty;
     public int ValueCount { get; set; }
     public List<string> Values { get; set; } = [];
     public List<string> Texts { get; set; } = [];

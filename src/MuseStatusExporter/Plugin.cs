@@ -1421,9 +1421,10 @@ public sealed class Plugin : IDalamudPlugin
 
             var scanned = 0;
             var visibleNames = new List<string>();
-            var detailCandidates = new List<string>();
+            var probes = new List<ContentsInfoAddonProbe>();
             AtkUnitBase* found = null;
             List<string>? foundTexts = null;
+            ContentsInfoAddonProbe? foundProbe = null;
             for (var a = 0; a < allUnits.Count; a++)
             {
                 var unit = allUnits.Entries[a].Value;
@@ -1438,20 +1439,18 @@ public sealed class Plugin : IDalamudPlugin
                 if (visibleNames.Count < 120 && !visibleNames.Contains(name))
                     visibleNames.Add(name);
 
-                if (name is ContentsInfoAddonName or GcSupplyAddonName)
-                    continue;
-
-                var texts = CollectAddonTexts(new AtkUnitBasePtr((nint)unit));
-                if (name == ContentsInfoDetailAddonName)
+                if (name is ContentsInfoAddonName or ContentsInfoDetailAddonName)
                 {
-                    // The detail addon renders its text through component
-                    // nodes our collector does not walk yet; record what
-                    // it currently shows as a fallback candidate.
-                    if (texts.Count > 0)
-                        detailCandidates.Add($"{name}: {texts.Count} texts");
+                    // Both Contents Info addons are probed in full (raw
+                    // AtkValues + tree texts) on every scan (v1.29.4).
+                    probes.Add(ProbeAddon(unit));
                     continue;
                 }
 
+                if (name == GcSupplyAddonName)
+                    continue;
+
+                var texts = CollectAddonTexts(new AtkUnitBasePtr((nint)unit));
                 if (texts.Count == 0)
                     continue;
                 if (!texts.Any(t => LotteryDetailMarkers.Any(m => t.Contains(m, StringComparison.Ordinal))))
@@ -1459,27 +1458,26 @@ public sealed class Plugin : IDalamudPlugin
 
                 found = unit;
                 foundTexts = texts;
+                foundProbe = ProbeAddon(unit);
                 break;
             }
 
             ContentsInfoDetailDump dump;
-            if (found != null && foundTexts != null)
+            if (found != null && foundTexts != null && foundProbe != null)
             {
-                var addonName = found->NameString;
-                var values = new AtkUnitBasePtr((nint)found).AtkValues.ToList();
-                var debug = BuildGcDebug(addonName, values);
                 dump = new ContentsInfoDetailDump
                 {
                     Character = character,
                     World = world,
                     CapturedAt = DateTimeOffset.Now.ToString("o"),
-                    Signature = addonName + "\n" + string.Join("\n", debug.Values)
+                    Signature = foundProbe.Name + "\n" + string.Join("\n", foundProbe.Values)
                         + "\n--texts--\n" + string.Join("\n", foundTexts),
-                    ValueCount = debug.ValueCount,
-                    Values = debug.Values,
+                    ValueCount = foundProbe.ValueCount,
+                    Values = foundProbe.Values,
                     Texts = foundTexts,
-                    Addon = addonName,
+                    Addon = foundProbe.Name,
                     ScanNote = $"found after scanning {scanned} loaded addons",
+                    Probes = probes,
                 };
             }
             else
@@ -1489,12 +1487,14 @@ public sealed class Plugin : IDalamudPlugin
                     Character = character,
                     World = world,
                     CapturedAt = DateTimeOffset.Now.ToString("o"),
-                    Signature = "notfound:" + string.Join(",", visibleNames) + "|" + string.Join(",", detailCandidates),
+                    Signature = "notfound:" + string.Join(",", visibleNames)
+                        + "|" + string.Join("|", probes.Select(p => p.Name + ":" + p.ValueCount + ":" + p.Texts.Count)),
                     ValueCount = 0,
                     Values = [],
                     Texts = [],
                     Addon = string.Empty,
-                    ScanNote = $"lottery detail NOT found; scanned {scanned} loaded addons; visible: {string.Join(", ", visibleNames)}; detail: {string.Join(", ", detailCandidates)}",
+                    ScanNote = $"lottery detail NOT found; scanned {scanned} loaded addons; visible: {string.Join(", ", visibleNames)}",
+                    Probes = probes,
                 };
             }
 
@@ -1547,6 +1547,83 @@ public sealed class Plugin : IDalamudPlugin
         }
 
         return texts;
+    }
+
+    /// <summary>
+    /// Diagnostic (v1.29.4): for one addon, record its non-default
+    /// AtkValues read DIRECTLY from the addon's value array (AtkValues /
+    /// AtkValuesCount), plus its tree-walked text count and first texts.
+    /// AtkValues are how the detail window actually receives its data
+    /// (the GC supply layout proved this), so they are read without the
+    /// Dalamud wrapper's conversion layer, which may hide value types
+    /// the dump formatter does not recognise.
+    /// </summary>
+    private static unsafe ContentsInfoAddonProbe ProbeAddon(AtkUnitBase* unit)
+    {
+        var probe = new ContentsInfoAddonProbe { Name = unit->NameString };
+        try
+        {
+            var count = unit->AtkValuesCount;
+            probe.ValueCount = count;
+            var values = unit->AtkValues;
+            for (var i = 0; i < count && probe.Values.Count < 600; i++)
+            {
+                var v = values[i];
+                string? repr = null;
+                switch (v.Type)
+                {
+                    case FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.Int:
+                        if (v.Int != 0) repr = v.Int.ToString();
+                        break;
+                    case FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.Int64:
+                        if (v.Int64 != 0) repr = v.Int64.ToString();
+                        break;
+                    case FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.UInt:
+                        if (v.UInt != 0) repr = v.UInt.ToString();
+                        break;
+                    case FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.UInt64:
+                        if (v.UInt64 != 0) repr = v.UInt64.ToString();
+                        break;
+                    case FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.Float:
+                        if (v.Float != 0) repr = v.Float.ToString("R");
+                        break;
+                    case FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.Bool:
+                        if (v.Bool) repr = "true";
+                        break;
+                    case FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.String:
+                    case FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.ManagedString:
+                        if (v.String.Value != null)
+                        {
+                            var s = v.String.ToString();
+                            if (s.Length > 0)
+                                repr = s.Length > 48 ? s[..48] : s;
+                        }
+                        break;
+                    case FFXIVClientStructs.FFXIV.Component.GUI.AtkValueType.Vector:
+                        if (v.Vector != null && v.Vector->LongCount > 0)
+                            repr = $"vector[{v.Vector->LongCount}]";
+                        break;
+                }
+
+                if (repr != null)
+                    probe.Values.Add($"{i}:{v.Type}:{repr}");
+            }
+        }
+        catch
+        {
+            // Best effort only.
+        }
+
+        try
+        {
+            probe.Texts = CollectAddonTexts(new AtkUnitBasePtr((nint)unit));
+        }
+        catch
+        {
+            // Best effort only.
+        }
+
+        return probe;
     }
 
     private static unsafe void CollectTextsFromNode(AtkResNode* node, List<string> texts, int depth, ref int budget)
@@ -2809,6 +2886,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             Addon = mine.Addon,
             ScanNote = mine.ScanNote,
+            Probes = mine.Probes,
             CapturedAt = mine.CapturedAt,
             ValueCount = mine.ValueCount,
             Values = mine.Values,
@@ -5511,6 +5589,9 @@ public sealed class Plugin : IDalamudPlugin
 
         /// <summary>Outcome of the addon scan (v1.29.2): what was scanned and whether the lottery detail was found.</summary>
         public string ScanNote { get; set; } = string.Empty;
+
+        /// <summary>Raw AtkValue / text probes of the ContentsInfo and ContentsInfoDetail addons (v1.29.4).</summary>
+        public List<ContentsInfoAddonProbe> Probes { get; set; } = [];
 
         /// <summary>When the dump was captured, local time ISO 8601.</summary>
         public string CapturedAt { get; set; } = string.Empty;
