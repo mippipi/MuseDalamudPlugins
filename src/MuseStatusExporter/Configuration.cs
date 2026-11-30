@@ -129,6 +129,12 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Latest placard sale-info observation per plot, captured by the housing lottery hook (v1.28.0). Persisted here so an entry seen during the entry period survives restarts until a newer view of the same placard replaces it.</summary>
     public List<HousingLotteryObservation> HousingLotteryObservations { get; set; } = [];
 
+    /// <summary>Diagnostic: whenever the Contents Info detail window (ContentsInfoDetail) is shown, record its AtkValues and visible texts (v1.29.0). The goal is to locate the player's own housing lottery entry (plot, entry number, purpose) in that window's values, the same way the Grand Company supply list is read from it. The latest dump per character is kept in <see cref="ContentsInfoDetailDumps"/> and included in the snapshot.</summary>
+    public bool DumpContentsInfoDetail { get; set; } = true;
+
+    /// <summary>Latest Contents Info detail dump per character (v1.29.0, diagnostic). Persisted so a dump captured while the detail window was open survives restarts until a different detail replaces it.</summary>
+    public List<ContentsInfoDetailDump> ContentsInfoDetailDumps { get; set; } = [];
+
     public void Save() => Plugin.PluginInterface.SavePluginConfig(this);
 }
 
@@ -154,4 +160,22 @@ public sealed class HousingLotteryObservation
     public uint EntryCount { get; set; }
     public string RawHex { get; set; } = string.Empty;
     public string ObservedAt { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// One diagnostic dump of the Contents Info detail window
+/// (ContentsInfoDetail) for a character (v1.29.0). Values uses the
+/// same "index:Type:value" format as the Grand Company capture debug
+/// data (zero / empty values skipped); Texts holds the window's
+/// visible text-node strings. Signature dedupes unchanged details.
+/// </summary>
+public sealed class ContentsInfoDetailDump
+{
+    public string Character { get; set; } = string.Empty;
+    public string World { get; set; } = string.Empty;
+    public string CapturedAt { get; set; } = string.Empty;
+    public string Signature { get; set; } = string.Empty;
+    public int ValueCount { get; set; }
+    public List<string> Values { get; set; } = [];
+    public List<string> Texts { get; set; } = [];
 }

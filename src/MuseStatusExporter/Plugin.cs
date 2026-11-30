@@ -463,6 +463,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private Hook<PlacardSaleInfoDelegate>? placardSaleInfoHook;
     private readonly object lotteryLock = new();
+    private readonly object detailDumpLock = new();
 
     private const string PlacardSaleInfoSignature = "41 0F 10 06 0F 11 43 48 41 0F 10 4E 10 0F 11 4B 58";
 
@@ -1327,6 +1328,7 @@ public sealed class Plugin : IDalamudPlugin
     private void OnGcWindowEvent(AddonEvent type, AddonArgs args)
     {
         PollGcWindows();
+        TryCaptureDetailDump();
     }
 
     private void PollGcWindows()
@@ -1343,6 +1345,111 @@ public sealed class Plugin : IDalamudPlugin
         {
             Log.Error(ex, "Failed to poll the Grand Company supply windows.");
         }
+    }
+
+    /// <summary>
+    /// Diagnostic (v1.29.0): whenever the Contents Info detail window is
+    /// shown, record its AtkValues and visible texts. The housing lottery
+    /// status detail is displayed through this same window, so its values
+    /// should reveal the player's own lottery entry (plot, entry number,
+    /// purpose) the way the Grand Company supply list is read from it.
+    /// Dumps are deduped by content signature, persisted per character,
+    /// embedded into the snapshot, and exported immediately on change.
+    /// </summary>
+    private unsafe void TryCaptureDetailDump()
+    {
+        if (!configuration.DumpContentsInfoDetail)
+            return;
+
+        try
+        {
+            var addon = GameGui.GetAddonByName(ContentsInfoDetailAddonName);
+            if (addon.IsNull || !addon.IsVisible)
+                return;
+
+            var values = addon.AtkValues.ToList();
+            if (values.Count == 0)
+                return;
+
+            var debug = BuildGcDebug(ContentsInfoDetailAddonName, values);
+            var texts = CollectAddonTexts(addon);
+            var signature = string.Join("\n", debug.Values) + "\n--texts--\n" + string.Join("\n", texts);
+
+            var player = ObjectTable.LocalPlayer;
+            if (player == null)
+                return;
+
+            var character = player.Name.TextValue;
+            var world = ResolveWorldName(player.HomeWorld.RowId);
+
+            var changed = false;
+            lock (detailDumpLock)
+            {
+                var list = configuration.ContentsInfoDetailDumps;
+                var existing = list.FirstOrDefault(d => d.Character == character && d.World == world);
+                if (existing == null || existing.Signature != signature)
+                {
+                    if (existing != null)
+                        list.Remove(existing);
+                    list.Add(new ContentsInfoDetailDump
+                    {
+                        Character = character,
+                        World = world,
+                        CapturedAt = DateTimeOffset.Now.ToString("o"),
+                        Signature = signature,
+                        ValueCount = debug.ValueCount,
+                        Values = debug.Values,
+                        Texts = texts,
+                    });
+                    configuration.Save();
+                    changed = true;
+                }
+            }
+
+            if (changed && TryExport(force: true))
+                Log.Info("Contents Info detail dump captured and exported (diagnostic).");
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to capture the Contents Info detail dump.");
+        }
+    }
+
+    /// <summary>
+    /// Collects the visible text-node strings of an addon (best effort,
+    /// deduped, capped). Used by the Contents Info detail diagnostic so
+    /// the displayed wording is available even if a value's meaning is
+    /// not yet identified.
+    /// </summary>
+    private static unsafe List<string> CollectAddonTexts(AtkUnitBasePtr addon)
+    {
+        var texts = new List<string>();
+        try
+        {
+            var unit = (AtkUnitBase*)addon.Address;
+            var nodes = unit->UldManager.NodeList;
+            var count = unit->UldManager.NodeListCount;
+            for (var i = 0; i < count && texts.Count < 120; i++)
+            {
+                var node = nodes[i];
+                if (node == null || node->Type != NodeType.Text)
+                    continue;
+
+                var text = ((AtkTextNode*)node)->NodeText.ToString();
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    text = text.Trim();
+                    if (!texts.Contains(text))
+                        texts.Add(text);
+                }
+            }
+        }
+        catch
+        {
+            // Best effort only: the AtkValues dump is the primary data.
+        }
+
+        return texts;
     }
 
     /// <summary>
@@ -2486,6 +2593,17 @@ public sealed class Plugin : IDalamudPlugin
             Log.Warning(ex, "Failed to read housing lottery placard observations.");
         }
 
+        // ---- Contents Info detail dump (v1.29.0, diagnostic) ------------------------
+        try
+        {
+            if (configuration.DumpContentsInfoDetail)
+                snapshot.ContentsInfoDetailDump = BuildContentsInfoDetailDump(snapshot.Character, snapshot.World);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to read the Contents Info detail dump.");
+        }
+
         return snapshot;
     }
 
@@ -2535,6 +2653,34 @@ public sealed class Plugin : IDalamudPlugin
                 ObservedAt = o.ObservedAt,
             };
         }).ToList();
+    }
+
+    /// <summary>
+    /// The latest Contents Info detail dump captured for this character
+    /// (v1.29.0, diagnostic); null when nothing has been captured yet.
+    /// Dumps persist in the plugin configuration, so a detail seen once
+    /// stays available to later exports until a different detail
+    /// replaces it.
+    /// </summary>
+    private ContentsInfoDetailDumpEntry? BuildContentsInfoDetailDump(string character, string world)
+    {
+        ContentsInfoDetailDump? mine;
+        lock (detailDumpLock)
+        {
+            mine = configuration.ContentsInfoDetailDumps
+                .FirstOrDefault(d => d.Character == character && d.World == world);
+        }
+
+        if (mine == null)
+            return null;
+
+        return new ContentsInfoDetailDumpEntry
+        {
+            CapturedAt = mine.CapturedAt,
+            ValueCount = mine.ValueCount,
+            Values = mine.Values,
+            Texts = mine.Texts,
+        };
     }
 
     /// <summary>
@@ -5172,6 +5318,7 @@ public sealed class Plugin : IDalamudPlugin
         public List<TrustMemberEntry>? Trust { get; set; }
         public BeastmasterData? Beastmaster { get; set; }
         public List<HousingLotteryEntry>? HousingLottery { get; set; }
+        public ContentsInfoDetailDumpEntry? ContentsInfoDetailDump { get; set; }
     }
 
     public sealed class HousingLotteryEntry
@@ -5213,6 +5360,28 @@ public sealed class Plugin : IDalamudPlugin
 
         /// <summary>When this observation was captured, local time ISO 8601.</summary>
         public string ObservedAt { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// Diagnostic dump of the Contents Info detail window for this
+    /// character (v1.29.0): the window's non-default AtkValues in
+    /// "index:Type:value" form plus its visible text-node strings,
+    /// captured while a detail (e.g. the housing lottery status) was
+    /// shown. Kept until the housing lottery entry layout is identified.
+    /// </summary>
+    public sealed class ContentsInfoDetailDumpEntry
+    {
+        /// <summary>When the dump was captured, local time ISO 8601.</summary>
+        public string CapturedAt { get; set; } = string.Empty;
+
+        /// <summary>Total number of AtkValues the window carried.</summary>
+        public int ValueCount { get; set; }
+
+        /// <summary>Non-zero / non-empty AtkValues, "index:Type:value".</summary>
+        public List<string> Values { get; set; } = [];
+
+        /// <summary>Visible text-node strings of the window.</summary>
+        public List<string> Texts { get; set; } = [];
     }
 
     public sealed class LocationData
