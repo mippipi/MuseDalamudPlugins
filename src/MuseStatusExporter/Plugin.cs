@@ -300,6 +300,7 @@ public sealed class Plugin : IDalamudPlugin
     // embedded into every snapshot until a newer capture replaces it.
     private const string GcSupplyAddonName = "GrandCompanySupplyList";
     private const string ContentsInfoDetailAddonName = "ContentsInfoDetail";
+    private const string ContentsInfoAddonName = "ContentsInfo";
     private readonly object gcLock = new();
     private readonly Dictionary<string, GrandCompanySupplyData> gcCaptureByCharacter = new();
     private readonly Dictionary<string, string> gcCaptureKeyByCharacter = new();
@@ -464,6 +465,7 @@ public sealed class Plugin : IDalamudPlugin
     private Hook<PlacardSaleInfoDelegate>? placardSaleInfoHook;
     private readonly object lotteryLock = new();
     private readonly object detailDumpLock = new();
+    private DateTime lastDetailDumpCheckUtc = DateTime.MinValue;
 
     private const string PlacardSaleInfoSignature = "41 0F 10 06 0F 11 43 48 41 0F 10 4E 10 0F 11 4B 58";
 
@@ -557,6 +559,9 @@ public sealed class Plugin : IDalamudPlugin
         AddonLifecycle.RegisterListener(AddonEvent.PostSetup, ContentsInfoDetailAddonName, OnGcWindowEvent);
         AddonLifecycle.RegisterListener(AddonEvent.PostRefresh, ContentsInfoDetailAddonName, OnGcWindowEvent);
         AddonLifecycle.RegisterListener(AddonEvent.PostUpdate, ContentsInfoDetailAddonName, OnGcWindowEvent);
+        AddonLifecycle.RegisterListener(AddonEvent.PostSetup, ContentsInfoAddonName, OnContentsInfoEvent);
+        AddonLifecycle.RegisterListener(AddonEvent.PostRefresh, ContentsInfoAddonName, OnContentsInfoEvent);
+        AddonLifecycle.RegisterListener(AddonEvent.PostUpdate, ContentsInfoAddonName, OnContentsInfoEvent);
 
         // Hook the achievement progress receive function (v1.12.2) so the
         // shared FATE counts are captured when the server answers this
@@ -953,6 +958,15 @@ public sealed class Plugin : IDalamudPlugin
             PollGcWindows();
         }
 
+        // Poll for the housing lottery status detail once a second
+        // (v1.29.1): it is a separate floating addon whose name is
+        // unknown, found by scanning while Contents Info is open.
+        if (now - lastDetailDumpCheckUtc >= TimeSpan.FromSeconds(1))
+        {
+            lastDetailDumpCheckUtc = now;
+            TryCaptureDetailDump();
+        }
+
         // Poll the shared FATE progress agent once a second (v1.12.0): its
         // data only exists after the client has received it, so capture it
         // whenever it is readable.
@@ -1331,6 +1345,21 @@ public sealed class Plugin : IDalamudPlugin
         TryCaptureDetailDump();
     }
 
+    /// <summary>
+    /// The housing lottery status detail is a SEPARATE floating addon
+    /// shown next to the Contents Info list window, not part of
+    /// ContentsInfoDetail (verified on a real machine, 2026-11-30: the
+    /// v1.29.0 dump, taken from ContentsInfoDetail while the lottery
+    /// detail was on screen, contained only Grand Company supply data).
+    /// Its name is unknown, so while the Contents Info window is open,
+    /// scan every visible addon for one whose texts contain the lottery
+    /// title / entry marker and dump that addon instead.
+    /// </summary>
+    private void OnContentsInfoEvent(AddonEvent type, AddonArgs args)
+    {
+        TryCaptureDetailDump();
+    }
+
     private void PollGcWindows()
     {
         if (!configuration.CaptureGcSupply)
@@ -1347,14 +1376,25 @@ public sealed class Plugin : IDalamudPlugin
         }
     }
 
+    // Text markers identifying the housing lottery status detail, in the
+    // client's languages this plugin ships for. The detail is a floating
+    // addon whose name is unknown; it is located by these markers.
+    private static readonly string[] LotteryDetailMarkers =
+    [
+        "ハウス抽選状況確認", "自身の抽選応募", "抽選番号",
+        "Housing Lottery Status", "Your Lottery Entry", "Lottery Entry Number",
+    ];
+
     /// <summary>
-    /// Diagnostic (v1.29.0): whenever the Contents Info detail window is
-    /// shown, record its AtkValues and visible texts. The housing lottery
-    /// status detail is displayed through this same window, so its values
-    /// should reveal the player's own lottery entry (plot, entry number,
-    /// purpose) the way the Grand Company supply list is read from it.
-    /// Dumps are deduped by content signature, persisted per character,
-    /// embedded into the snapshot, and exported immediately on change.
+    /// Diagnostic (v1.29.0, reworked in v1.29.1): find the housing lottery
+    /// status detail addon and record its name, AtkValues and visible
+    /// texts. The detail is a separate floating addon next to the
+    /// Contents Info list (its addon name is unknown), so it is located
+    /// by scanning the visible addons for one carrying the lottery
+    /// title / entry texts — but only while the Contents Info window is
+    /// open, to keep the scan cheap and the hits specific. Dumps are
+    /// deduped by content signature, persisted per character, embedded
+    /// into the snapshot, and exported immediately on change.
     /// </summary>
     private unsafe void TryCaptureDetailDump()
     {
@@ -1363,55 +1403,71 @@ public sealed class Plugin : IDalamudPlugin
 
         try
         {
-            var addon = GameGui.GetAddonByName(ContentsInfoDetailAddonName);
-            if (addon.IsNull || !addon.IsVisible)
+            var contentsInfo = GameGui.GetAddonByName(ContentsInfoAddonName);
+            if (contentsInfo.IsNull || !contentsInfo.IsVisible)
                 return;
 
-            var values = addon.AtkValues.ToList();
-            if (values.Count == 0)
-                return;
-
-            var debug = BuildGcDebug(ContentsInfoDetailAddonName, values);
-            var texts = CollectAddonTexts(addon);
-            var signature = string.Join("\n", debug.Values) + "\n--texts--\n" + string.Join("\n", texts);
-
-            var player = ObjectTable.LocalPlayer;
-            if (player == null)
-                return;
-
-            var character = player.Name.TextValue;
-            var world = ResolveWorldName(player.HomeWorld.RowId);
-
-            var changed = false;
-            lock (detailDumpLock)
+            var stage = AtkStage.Instance();
+            var depthLayer3 = stage->RaptureAtkUnitManager->AtkUnitManager.DepthLayerThreeList;
+            for (var a = 0; a < depthLayer3.Count; a++)
             {
-                var list = configuration.ContentsInfoDetailDumps;
-                var existing = list.FirstOrDefault(d => d.Character == character && d.World == world);
-                if (existing == null || existing.Signature != signature)
-                {
-                    if (existing != null)
-                        list.Remove(existing);
-                    list.Add(new ContentsInfoDetailDump
-                    {
-                        Character = character,
-                        World = world,
-                        CapturedAt = DateTimeOffset.Now.ToString("o"),
-                        Signature = signature,
-                        ValueCount = debug.ValueCount,
-                        Values = debug.Values,
-                        Texts = texts,
-                    });
-                    configuration.Save();
-                    changed = true;
-                }
-            }
+                var unit = depthLayer3.Entries[a].Value;
+                if (unit == null || !unit->IsVisible)
+                    continue;
 
-            if (changed && TryExport(force: true))
-                Log.Info("Contents Info detail dump captured and exported (diagnostic).");
+                var texts = CollectAddonTexts(new AtkUnitBasePtr((nint)unit));
+                if (texts.Count == 0)
+                    continue;
+                if (!texts.Any(t => LotteryDetailMarkers.Any(m => t.Contains(m, StringComparison.Ordinal))))
+                    continue;
+
+                var addonName = unit->NameString;
+                var values = new AtkUnitBasePtr((nint)unit).AtkValues.ToList();
+                var debug = BuildGcDebug(addonName, values);
+                var signature = addonName + "\n" + string.Join("\n", debug.Values)
+                    + "\n--texts--\n" + string.Join("\n", texts);
+
+                var player = ObjectTable.LocalPlayer;
+                if (player == null)
+                    return;
+
+                var character = player.Name.TextValue;
+                var world = ResolveWorldName(player.HomeWorld.RowId);
+
+                var changed = false;
+                lock (detailDumpLock)
+                {
+                    var list = configuration.ContentsInfoDetailDumps;
+                    var existing = list.FirstOrDefault(d => d.Character == character && d.World == world);
+                    if (existing == null || existing.Signature != signature)
+                    {
+                        if (existing != null)
+                            list.Remove(existing);
+                        list.Add(new ContentsInfoDetailDump
+                        {
+                            Character = character,
+                            World = world,
+                            CapturedAt = DateTimeOffset.Now.ToString("o"),
+                            Signature = signature,
+                            ValueCount = debug.ValueCount,
+                            Values = debug.Values,
+                            Texts = texts,
+                            Addon = addonName,
+                        });
+                        configuration.Save();
+                        changed = true;
+                    }
+                }
+
+                if (changed && TryExport(force: true))
+                    Log.Info("Housing lottery detail dump captured from addon {Addon} and exported (diagnostic).", addonName);
+
+                return;
+            }
         }
         catch (Exception ex)
         {
-            Log.Warning(ex, "Failed to capture the Contents Info detail dump.");
+            Log.Warning(ex, "Failed to capture the housing lottery detail dump.");
         }
     }
 
@@ -2676,6 +2732,7 @@ public sealed class Plugin : IDalamudPlugin
 
         return new ContentsInfoDetailDumpEntry
         {
+            Addon = mine.Addon,
             CapturedAt = mine.CapturedAt,
             ValueCount = mine.ValueCount,
             Values = mine.Values,
@@ -5363,14 +5420,18 @@ public sealed class Plugin : IDalamudPlugin
     }
 
     /// <summary>
-    /// Diagnostic dump of the Contents Info detail window for this
-    /// character (v1.29.0): the window's non-default AtkValues in
-    /// "index:Type:value" form plus its visible text-node strings,
-    /// captured while a detail (e.g. the housing lottery status) was
-    /// shown. Kept until the housing lottery entry layout is identified.
+    /// Diagnostic dump of the housing lottery status detail window for
+    /// this character (v1.29.0, reworked in v1.29.1): the detail addon's
+    /// name, its non-default AtkValues in "index:Type:value" form, and
+    /// its visible text-node strings, captured while the lottery status
+    /// detail was shown. Kept until the lottery entry layout is
+    /// identified.
     /// </summary>
     public sealed class ContentsInfoDetailDumpEntry
     {
+        /// <summary>Name of the addon the dump was taken from.</summary>
+        public string Addon { get; set; } = string.Empty;
+
         /// <summary>When the dump was captured, local time ISO 8601.</summary>
         public string CapturedAt { get; set; } = string.Empty;
 

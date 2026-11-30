@@ -171,6 +171,7 @@ public sealed class HousingLotteryObservation
 /// </summary>
 public sealed class ContentsInfoDetailDump
 {
+    public string Addon { get; set; } = string.Empty;
     public string Character { get; set; } = string.Empty;
     public string World { get; set; } = string.Empty;
     public string CapturedAt { get; set; } = string.Empty;
