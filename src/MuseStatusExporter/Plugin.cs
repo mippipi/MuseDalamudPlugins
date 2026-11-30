@@ -961,6 +961,9 @@ public sealed class Plugin : IDalamudPlugin
         // Poll for the housing lottery status detail once a second
         // (v1.29.1): it is a separate floating addon whose name is
         // unknown, found by scanning while Contents Info is open.
+        // While it is open, the dump is re-captured on every poll so the
+        // detail's current texts/values always reach the export even
+        // when the capture moment raced the window's own rendering.
         if (now - lastDetailDumpCheckUtc >= TimeSpan.FromSeconds(1))
         {
             lastDetailDumpCheckUtc = now;
@@ -1406,10 +1409,6 @@ public sealed class Plugin : IDalamudPlugin
 
         try
         {
-            var contentsInfo = GameGui.GetAddonByName(ContentsInfoAddonName);
-            if (contentsInfo.IsNull || !contentsInfo.IsVisible)
-                return;
-
             var player = ObjectTable.LocalPlayer;
             if (player == null)
                 return;
@@ -1422,6 +1421,7 @@ public sealed class Plugin : IDalamudPlugin
 
             var scanned = 0;
             var visibleNames = new List<string>();
+            var detailCandidates = new List<string>();
             AtkUnitBase* found = null;
             List<string>? foundTexts = null;
             for (var a = 0; a < allUnits.Count; a++)
@@ -1435,13 +1435,23 @@ public sealed class Plugin : IDalamudPlugin
                     continue;
 
                 var name = unit->NameString;
-                if (visibleNames.Count < 80 && !visibleNames.Contains(name))
+                if (visibleNames.Count < 120 && !visibleNames.Contains(name))
                     visibleNames.Add(name);
 
-                if (name is ContentsInfoAddonName or ContentsInfoDetailAddonName or GcSupplyAddonName)
+                if (name is ContentsInfoAddonName or GcSupplyAddonName)
                     continue;
 
                 var texts = CollectAddonTexts(new AtkUnitBasePtr((nint)unit));
+                if (name == ContentsInfoDetailAddonName)
+                {
+                    // The detail addon renders its text through component
+                    // nodes our collector does not walk yet; record what
+                    // it currently shows as a fallback candidate.
+                    if (texts.Count > 0)
+                        detailCandidates.Add($"{name}: {texts.Count} texts");
+                    continue;
+                }
+
                 if (texts.Count == 0)
                     continue;
                 if (!texts.Any(t => LotteryDetailMarkers.Any(m => t.Contains(m, StringComparison.Ordinal))))
@@ -1479,12 +1489,12 @@ public sealed class Plugin : IDalamudPlugin
                     Character = character,
                     World = world,
                     CapturedAt = DateTimeOffset.Now.ToString("o"),
-                    Signature = "notfound:" + string.Join(",", visibleNames),
+                    Signature = "notfound:" + string.Join(",", visibleNames) + "|" + string.Join(",", detailCandidates),
                     ValueCount = 0,
                     Values = [],
                     Texts = [],
                     Addon = string.Empty,
-                    ScanNote = $"lottery detail NOT found; scanned {scanned} loaded addons; visible: {string.Join(", ", visibleNames)}",
+                    ScanNote = $"lottery detail NOT found; scanned {scanned} loaded addons; visible: {string.Join(", ", visibleNames)}; detail: {string.Join(", ", detailCandidates)}",
                 };
             }
 
@@ -1514,9 +1524,13 @@ public sealed class Plugin : IDalamudPlugin
 
     /// <summary>
     /// Collects the visible text-node strings of an addon (best effort,
-    /// deduped, capped). Used by the Contents Info detail diagnostic so
-    /// the displayed wording is available even if a value's meaning is
-    /// not yet identified.
+    /// deduped, capped). Walks the addon's node TREE recursively through
+    /// child / sibling links and into component nodes' own UldManagers
+    /// (v1.29.3): detail windows such as ContentsInfoDetail keep their
+    /// text inside components, which the flat NodeList does not contain
+    /// — a flat walk found zero texts there on a real machine
+    /// (2026-11-30) even though the window was visibly showing text.
+    /// Depth and node budgets keep a malformed tree from looping.
     /// </summary>
     private static unsafe List<string> CollectAddonTexts(AtkUnitBasePtr addon)
     {
@@ -1524,14 +1538,23 @@ public sealed class Plugin : IDalamudPlugin
         try
         {
             var unit = (AtkUnitBase*)addon.Address;
-            var nodes = unit->UldManager.NodeList;
-            var count = unit->UldManager.NodeListCount;
-            for (var i = 0; i < count && texts.Count < 120; i++)
-            {
-                var node = nodes[i];
-                if (node == null || node->Type != NodeType.Text)
-                    continue;
+            var budget = 4000;
+            CollectTextsFromNode(unit->RootNode, texts, 0, ref budget);
+        }
+        catch
+        {
+            // Best effort only: the AtkValues dump is the primary data.
+        }
 
+        return texts;
+    }
+
+    private static unsafe void CollectTextsFromNode(AtkResNode* node, List<string> texts, int depth, ref int budget)
+    {
+        while (node != null && texts.Count < 120 && budget-- > 0)
+        {
+            if (node->Type == NodeType.Text)
+            {
                 var text = ((AtkTextNode*)node)->NodeText.ToString();
                 if (!string.IsNullOrWhiteSpace(text))
                 {
@@ -1540,13 +1563,24 @@ public sealed class Plugin : IDalamudPlugin
                         texts.Add(text);
                 }
             }
-        }
-        catch
-        {
-            // Best effort only: the AtkValues dump is the primary data.
-        }
 
-        return texts;
+            if (depth < 12)
+            {
+                if (node->ChildNode != null)
+                    CollectTextsFromNode(node->ChildNode, texts, depth + 1, ref budget);
+
+                if (node->Type == NodeType.Component)
+                {
+                    var component = ((AtkComponentNode*)node)->Component;
+                    if (component != null && component->OwnerNode != (AtkComponentNode*)node)
+                        CollectTextsFromNode((AtkResNode*)component->OwnerNode, texts, depth + 1, ref budget);
+                    else if (component != null)
+                        CollectTextsFromNode(component->UldManager.RootNode, texts, depth + 1, ref budget);
+                }
+            }
+
+            node = node->NextSiblingNode;
+        }
     }
 
     /// <summary>
@@ -5368,6 +5402,7 @@ public sealed class Plugin : IDalamudPlugin
         public OccultCrescentData? OccultCrescent => Snapshot.OccultCrescent;
         public SquadronData? Squadron => Snapshot.Squadron;
         public List<FolkloreTomeEntry>? Folklore => Snapshot.Folklore;
+        public ContentsInfoDetailDumpEntry? ContentsInfoDetailDump => Snapshot.ContentsInfoDetailDump;
 
         // PlayTime and GcAgentProbe are deliberately NOT part of the
         // payload: both change on every read (session seconds grow, the
