@@ -1443,7 +1443,20 @@ public sealed class Plugin : IDalamudPlugin
                 {
                     // Both Contents Info addons are probed in full (raw
                     // AtkValues + tree texts) on every scan (v1.29.4).
-                    probes.Add(ProbeAddon(unit));
+                    // v1.29.5: the detail's data lives in the DETAIL
+                    // addon's string values (indices 119–123: status,
+                    // district/ward/plot, entry number, purpose), so a
+                    // probe whose string values carry the lottery markers
+                    // is the found detail.
+                    var probe = ProbeAddon(unit);
+                    probes.Add(probe);
+                    if (found == null && name == ContentsInfoDetailAddonName
+                        && probe.Values.Any(v => LotteryDetailMarkers.Any(m => v.Contains(m, StringComparison.Ordinal))))
+                    {
+                        found = unit;
+                        foundTexts = probe.Texts;
+                        foundProbe = probe;
+                    }
                     continue;
                 }
 
@@ -1463,7 +1476,7 @@ public sealed class Plugin : IDalamudPlugin
             }
 
             ContentsInfoDetailDump dump;
-            if (found != null && foundTexts != null && foundProbe != null)
+            if (found != null && foundProbe != null)
             {
                 dump = new ContentsInfoDetailDump
                 {
@@ -1471,10 +1484,10 @@ public sealed class Plugin : IDalamudPlugin
                     World = world,
                     CapturedAt = DateTimeOffset.Now.ToString("o"),
                     Signature = foundProbe.Name + "\n" + string.Join("\n", foundProbe.Values)
-                        + "\n--texts--\n" + string.Join("\n", foundTexts),
+                        + "\n--texts--\n" + string.Join("\n", foundProbe.Texts),
                     ValueCount = foundProbe.ValueCount,
                     Values = foundProbe.Values,
-                    Texts = foundTexts,
+                    Texts = foundProbe.Texts,
                     Addon = foundProbe.Name,
                     ScanNote = $"found after scanning {scanned} loaded addons",
                     Probes = probes,
