@@ -1386,15 +1386,18 @@ public sealed class Plugin : IDalamudPlugin
     ];
 
     /// <summary>
-    /// Diagnostic (v1.29.0, reworked in v1.29.1): find the housing lottery
-    /// status detail addon and record its name, AtkValues and visible
-    /// texts. The detail is a separate floating addon next to the
-    /// Contents Info list (its addon name is unknown), so it is located
-    /// by scanning the visible addons for one carrying the lottery
-    /// title / entry texts — but only while the Contents Info window is
-    /// open, to keep the scan cheap and the hits specific. Dumps are
-    /// deduped by content signature, persisted per character, embedded
-    /// into the snapshot, and exported immediately on change.
+    /// Diagnostic (v1.29.0, reworked in v1.29.1/v1.29.2): find the housing
+    /// lottery status detail addon and record its name, AtkValues and
+    /// visible texts. The detail is a separate floating addon next to
+    /// the Contents Info list (its addon name is unknown), so it is
+    /// located by scanning ALL loaded addons for one carrying the
+    /// lottery title / entry texts — but only while the Contents Info
+    /// window is open, to keep the scan cheap and the hits specific.
+    /// Every scan outcome (found / not found / candidates seen) is
+    /// written into the dump entry's ScanNote so a miss is diagnosable
+    /// from the export alone. Dumps are deduped by content signature,
+    /// persisted per character, embedded into the snapshot, and
+    /// exported immediately on change.
     /// </summary>
     private unsafe void TryCaptureDetailDump()
     {
@@ -1407,12 +1410,35 @@ public sealed class Plugin : IDalamudPlugin
             if (contentsInfo.IsNull || !contentsInfo.IsVisible)
                 return;
 
+            var player = ObjectTable.LocalPlayer;
+            if (player == null)
+                return;
+
+            var character = player.Name.TextValue;
+            var world = ResolveWorldName(player.HomeWorld.RowId);
+
             var stage = AtkStage.Instance();
-            var depthLayer3 = stage->RaptureAtkUnitManager->AtkUnitManager.DepthLayerThreeList;
-            for (var a = 0; a < depthLayer3.Count; a++)
+            var allUnits = stage->RaptureAtkUnitManager->AtkUnitManager.AllLoadedUnitsList;
+
+            var scanned = 0;
+            var visibleNames = new List<string>();
+            AtkUnitBase* found = null;
+            List<string>? foundTexts = null;
+            for (var a = 0; a < allUnits.Count; a++)
             {
-                var unit = depthLayer3.Entries[a].Value;
-                if (unit == null || !unit->IsVisible)
+                var unit = allUnits.Entries[a].Value;
+                if (unit == null)
+                    continue;
+
+                scanned++;
+                if (!unit->IsVisible)
+                    continue;
+
+                var name = unit->NameString;
+                if (visibleNames.Count < 80 && !visibleNames.Contains(name))
+                    visibleNames.Add(name);
+
+                if (name is ContentsInfoAddonName or ContentsInfoDetailAddonName or GcSupplyAddonName)
                     continue;
 
                 var texts = CollectAddonTexts(new AtkUnitBasePtr((nint)unit));
@@ -1421,49 +1447,64 @@ public sealed class Plugin : IDalamudPlugin
                 if (!texts.Any(t => LotteryDetailMarkers.Any(m => t.Contains(m, StringComparison.Ordinal))))
                     continue;
 
-                var addonName = unit->NameString;
-                var values = new AtkUnitBasePtr((nint)unit).AtkValues.ToList();
-                var debug = BuildGcDebug(addonName, values);
-                var signature = addonName + "\n" + string.Join("\n", debug.Values)
-                    + "\n--texts--\n" + string.Join("\n", texts);
-
-                var player = ObjectTable.LocalPlayer;
-                if (player == null)
-                    return;
-
-                var character = player.Name.TextValue;
-                var world = ResolveWorldName(player.HomeWorld.RowId);
-
-                var changed = false;
-                lock (detailDumpLock)
-                {
-                    var list = configuration.ContentsInfoDetailDumps;
-                    var existing = list.FirstOrDefault(d => d.Character == character && d.World == world);
-                    if (existing == null || existing.Signature != signature)
-                    {
-                        if (existing != null)
-                            list.Remove(existing);
-                        list.Add(new ContentsInfoDetailDump
-                        {
-                            Character = character,
-                            World = world,
-                            CapturedAt = DateTimeOffset.Now.ToString("o"),
-                            Signature = signature,
-                            ValueCount = debug.ValueCount,
-                            Values = debug.Values,
-                            Texts = texts,
-                            Addon = addonName,
-                        });
-                        configuration.Save();
-                        changed = true;
-                    }
-                }
-
-                if (changed && TryExport(force: true))
-                    Log.Info("Housing lottery detail dump captured from addon {Addon} and exported (diagnostic).", addonName);
-
-                return;
+                found = unit;
+                foundTexts = texts;
+                break;
             }
+
+            ContentsInfoDetailDump dump;
+            if (found != null && foundTexts != null)
+            {
+                var addonName = found->NameString;
+                var values = new AtkUnitBasePtr((nint)found).AtkValues.ToList();
+                var debug = BuildGcDebug(addonName, values);
+                dump = new ContentsInfoDetailDump
+                {
+                    Character = character,
+                    World = world,
+                    CapturedAt = DateTimeOffset.Now.ToString("o"),
+                    Signature = addonName + "\n" + string.Join("\n", debug.Values)
+                        + "\n--texts--\n" + string.Join("\n", foundTexts),
+                    ValueCount = debug.ValueCount,
+                    Values = debug.Values,
+                    Texts = foundTexts,
+                    Addon = addonName,
+                    ScanNote = $"found after scanning {scanned} loaded addons",
+                };
+            }
+            else
+            {
+                dump = new ContentsInfoDetailDump
+                {
+                    Character = character,
+                    World = world,
+                    CapturedAt = DateTimeOffset.Now.ToString("o"),
+                    Signature = "notfound:" + string.Join(",", visibleNames),
+                    ValueCount = 0,
+                    Values = [],
+                    Texts = [],
+                    Addon = string.Empty,
+                    ScanNote = $"lottery detail NOT found; scanned {scanned} loaded addons; visible: {string.Join(", ", visibleNames)}",
+                };
+            }
+
+            var changed = false;
+            lock (detailDumpLock)
+            {
+                var list = configuration.ContentsInfoDetailDumps;
+                var existing = list.FirstOrDefault(d => d.Character == character && d.World == world);
+                if (existing == null || existing.Signature != dump.Signature)
+                {
+                    if (existing != null)
+                        list.Remove(existing);
+                    list.Add(dump);
+                    configuration.Save();
+                    changed = true;
+                }
+            }
+
+            if (changed && TryExport(force: true))
+                Log.Info("Housing lottery detail scan updated the dump and exported (diagnostic): {Note}", dump.ScanNote);
         }
         catch (Exception ex)
         {
@@ -2733,6 +2774,7 @@ public sealed class Plugin : IDalamudPlugin
         return new ContentsInfoDetailDumpEntry
         {
             Addon = mine.Addon,
+            ScanNote = mine.ScanNote,
             CapturedAt = mine.CapturedAt,
             ValueCount = mine.ValueCount,
             Values = mine.Values,
@@ -5431,6 +5473,9 @@ public sealed class Plugin : IDalamudPlugin
     {
         /// <summary>Name of the addon the dump was taken from.</summary>
         public string Addon { get; set; } = string.Empty;
+
+        /// <summary>Outcome of the addon scan (v1.29.2): what was scanned and whether the lottery detail was found.</summary>
+        public string ScanNote { get; set; } = string.Empty;
 
         /// <summary>When the dump was captured, local time ISO 8601.</summary>
         public string CapturedAt { get; set; } = string.Empty;
