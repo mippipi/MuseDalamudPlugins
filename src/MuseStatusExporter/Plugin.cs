@@ -1516,7 +1516,15 @@ public sealed class Plugin : IDalamudPlugin
             {
                 var list = configuration.ContentsInfoDetailDumps;
                 var existing = list.FirstOrDefault(d => d.Character == character && d.World == world);
-                if (existing == null || existing.Signature != dump.Signature)
+                // A found record is sticky (v1.29.6): a later miss must
+                // not erase it. The scan runs every second, so closing
+                // the detail would otherwise overwrite the found entry
+                // before the uploader sends the file — a real-machine
+                // miss sequence (2026-12-01) showed exactly that risk.
+                // Only a newer found record replaces a found one.
+                var keepFound = string.IsNullOrEmpty(dump.Addon)
+                    && existing != null && !string.IsNullOrEmpty(existing.Addon);
+                if (!keepFound && (existing == null || existing.Signature != dump.Signature))
                 {
                     if (existing != null)
                         list.Remove(existing);
