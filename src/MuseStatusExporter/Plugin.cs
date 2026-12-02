@@ -477,6 +477,8 @@ public sealed class Plugin : IDalamudPlugin
     // Config downlink (v1.8.0): applies configuration files sent by Muse.
     private readonly ConfigSyncProcessor configSync;
     private DateTime lastConfigSyncUtc = DateTime.MinValue;
+    private readonly WrathMinionGuard wrathGuard;
+    private DateTime lastWrathGuardUtc = DateTime.MinValue;
 
     // ---- Feature settings (v1.10.0) -----------------------------------------
     private readonly Configuration configuration;
@@ -535,6 +537,7 @@ public sealed class Plugin : IDalamudPlugin
         configSync = new ConfigSyncProcessor(configDirectory, GetCurrentCharacterState);
 
         configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        wrathGuard = new WrathMinionGuard(() => configuration.StopWrathAutoRotationDuringMinionDuty);
         configWindow = new ConfigWindow(configuration);
         reportWindow = new ReportWindow(configuration, configDirectory, () => lastBuiltSnapshot);
         windowSystem = new WindowSystem("MuseStatusExporter");
@@ -764,6 +767,9 @@ public sealed class Plugin : IDalamudPlugin
         ClientState.Login -= OnLogin;
         Framework.Update -= OnFrameworkUpdate;
         CommandManager.RemoveHandler(CommandName);
+
+        // Release the Wrath auto-rotation lease, if held (v1.31.0).
+        wrathGuard.Dispose();
 
         achievementProgressHook?.Disable();
         achievementProgressHook?.Dispose();
@@ -1001,6 +1007,14 @@ public sealed class Plugin : IDalamudPlugin
         {
             lastConfigSyncUtc = now;
             configSync.Tick();
+        }
+
+        // Hold Wrath Combo's auto-rotation off while FFXIVMinion is
+        // driving this client through a duty (v1.31.0).
+        if (now - lastWrathGuardUtc >= TimeSpan.FromSeconds(2))
+        {
+            lastWrathGuardUtc = now;
+            wrathGuard.Tick();
         }
 
         // Poll the summoned retainer's market listings once a second
@@ -2477,6 +2491,9 @@ public sealed class Plugin : IDalamudPlugin
             Character = player.Name.TextValue,
             World = ResolveWorldName(player.HomeWorld.RowId),
             PluginVersion = typeof(Plugin).Assembly.GetName().Version?.ToString() ?? string.Empty,
+            MinionAttached = wrathGuard.MinionAttached,
+            MinionModules = wrathGuard.MinionModuleNames.ToList(),
+            WrathAutoRotationHeld = wrathGuard.Holding,
         };
 
         // ---- Job / class levels -------------------------------------------
@@ -5545,6 +5562,15 @@ public sealed class Plugin : IDalamudPlugin
         public List<RetainerEntry> Retainers { get; set; } = [];
         public string PluginVersion { get; set; } = string.Empty;
         public bool? HaloneEarringEquipped { get; set; }
+
+        /// <summary>Whether an FFXIVMinion module is loaded in this client (v1.31.0, Wrath guard detection).</summary>
+        public bool MinionAttached { get; set; }
+
+        /// <summary>The process module names that matched the Minion detection (v1.31.0).</summary>
+        public List<string> MinionModules { get; set; } = [];
+
+        /// <summary>Whether the Wrath guard is currently holding Wrath Combo's auto-rotation off via its IPC lease (v1.31.0).</summary>
+        public bool WrathAutoRotationHeld { get; set; }
         public MainScenarioData? MainScenario { get; set; }
         public List<FateProgressZoneEntry> FateProgress { get; set; } = [];
         public QuestProgressData? QuestProgress { get; set; }
