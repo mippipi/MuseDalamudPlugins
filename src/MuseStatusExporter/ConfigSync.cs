@@ -32,6 +32,18 @@ namespace MuseStatusExporter;
 ///   enabled as a side effect; its new config applies on next load.
 /// - Every request produces an entry in "ffxiv-config-results.json"
 ///   (uploaded by the uploader) so Muse can confirm the outcome.
+///
+/// Character-scoped overrides (v1.30.0): an envelope that also names a
+/// character (CharacterName + WorldName) does not replace the file right
+/// away. It registers an override: while that character is logged in on
+/// this client, the target file holds the override content; while any
+/// other character is logged in, it holds the "base" content (the file
+/// as it was when the first override for that target was registered).
+/// Swaps run through the same disable / write / enable job as a normal
+/// apply, are only performed away from a known state (the base or one of
+/// the registered overrides for the target), and are deferred while the
+/// player is in combat or zoning. An envelope with
+/// ClearCharacterOverride removes the override again.
 /// </summary>
 internal sealed class ConfigSyncProcessor
 {
@@ -40,6 +52,7 @@ internal sealed class ConfigSyncProcessor
     private static readonly TimeSpan UnloadTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan PostUnloadGraceTime = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan EnableSettleTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan CharacterStableDelay = TimeSpan.FromSeconds(5);
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -49,12 +62,21 @@ internal sealed class ConfigSyncProcessor
     private readonly string doneDirectory;
     private readonly string backupRoot;
     private readonly string resultsPath;
+    private readonly string overridesPath;
+    private readonly Func<(string? CharacterName, string? WorldName, bool IsBusy)>? characterProvider;
 
     private bool initialized;
     private ConfigResultsFile? results;
     private ActiveJob? activeJob;
+    private ConfigOverridesFile? overrides;
+    private DateTime overridesFileWriteUtc = DateTime.MinValue;
+    private string? pendingCharacterKey;
+    private DateTime pendingCharacterSinceUtc = DateTime.MinValue;
+    private string? evaluatedCharacterKey;
+    private readonly Queue<PendingSwap> pendingSwaps = new();
 
-    public ConfigSyncProcessor(string configDirectory)
+    public ConfigSyncProcessor(string configDirectory,
+        Func<(string? CharacterName, string? WorldName, bool IsBusy)>? characterProvider = null)
     {
         this.configDirectory = configDirectory;
         pluginConfigsRoot = Directory.GetParent(configDirectory)?.FullName ?? configDirectory;
@@ -62,6 +84,8 @@ internal sealed class ConfigSyncProcessor
         doneDirectory = Path.Combine(inboxDirectory, "done");
         backupRoot = Path.Combine(configDirectory, "config-backups");
         resultsPath = Path.Combine(configDirectory, "ffxiv-config-results.json");
+        overridesPath = Path.Combine(configDirectory, "config-character-overrides.json");
+        this.characterProvider = characterProvider;
     }
 
     /// <summary>Short human-readable state for the /mstatus config subcommand.</summary>
@@ -83,7 +107,9 @@ internal sealed class ConfigSyncProcessor
         var lastText = last == null
             ? "no results yet"
             : $"{last.Status}: {last.Target} ({last.At})";
-        return $"inbox {pending} pending; last result: {lastText}";
+        LoadOverrides();
+        var overrideCount = overrides?.Overrides.Count ?? 0;
+        return $"inbox {pending} pending; character overrides: {overrideCount}; last result: {lastText}";
     }
 
     /// <summary>Advances the request queue. Called about once a second.</summary>
@@ -101,7 +127,18 @@ internal sealed class ConfigSyncProcessor
 
             var next = FindNextEnvelope();
             if (next != null)
+            {
                 StartJob(next);
+                return;
+            }
+
+            if (pendingSwaps.Count > 0)
+            {
+                StartSwapJob(pendingSwaps.Dequeue());
+                return;
+            }
+
+            EvaluateCharacterOverrides();
         }
         catch (Exception ex)
         {
@@ -285,6 +322,16 @@ internal sealed class ConfigSyncProcessor
 
         UpsertResult(envelope.Id, envelope.Target ?? string.Empty, envelope.PluginName,
             "processing", "Applying.");
+
+        // Character-scoped requests register (or clear) an override
+        // instead of replacing the file immediately (v1.30.0).
+        if (envelope.ClearCharacterOverride
+            || !string.IsNullOrWhiteSpace(envelope.CharacterName)
+            || !string.IsNullOrWhiteSpace(envelope.WorldName))
+        {
+            HandleCharacterOverrideRequest(envelope, inboxPath);
+            return;
+        }
 
         try
         {
@@ -558,6 +605,356 @@ internal sealed class ConfigSyncProcessor
     }
 
     // ------------------------------------------------------------------
+    // Character-scoped overrides (v1.30.0)
+    // ------------------------------------------------------------------
+
+    private void LoadOverrides(bool force = false)
+    {
+        try
+        {
+            if (!File.Exists(overridesPath))
+            {
+                overrides ??= new ConfigOverridesFile();
+                return;
+            }
+
+            // Other clients share this folder, so pick up registrations
+            // another instance wrote.
+            var writeUtc = File.GetLastWriteTimeUtc(overridesPath);
+            if (!force && overrides != null && writeUtc == overridesFileWriteUtc)
+                return;
+
+            overrides = JsonSerializer.Deserialize<ConfigOverridesFile>(File.ReadAllText(overridesPath))
+                        ?? new ConfigOverridesFile();
+            overridesFileWriteUtc = writeUtc;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Warning(ex, "Failed to load the character overrides file; keeping the current set.");
+            overrides ??= new ConfigOverridesFile();
+        }
+    }
+
+    private void SaveOverrides()
+    {
+        if (overrides == null)
+            return;
+
+        overrides.UpdatedAt = DateTimeOffset.Now.ToString("o");
+        var json = JsonSerializer.Serialize(overrides, JsonOptions);
+        var tmpPath = overridesPath + ".tmp";
+        File.WriteAllText(tmpPath, json);
+        if (File.Exists(overridesPath))
+            File.Replace(tmpPath, overridesPath, null);
+        else
+            File.Move(tmpPath, overridesPath);
+        overridesFileWriteUtc = File.GetLastWriteTimeUtc(overridesPath);
+    }
+
+    private void HandleCharacterOverrideRequest(ConfigRequestEnvelope envelope, string inboxPath)
+    {
+        if (string.IsNullOrWhiteSpace(envelope.CharacterName) || string.IsNullOrWhiteSpace(envelope.WorldName))
+        {
+            FinalizeJob(envelope, inboxPath, "failed",
+                "A character-scoped request needs both CharacterName and WorldName.");
+            return;
+        }
+
+        var targetPath = ResolveTargetPath(envelope.Target, out var targetError);
+        if (targetPath == null)
+        {
+            FinalizeJob(envelope, inboxPath, "failed", targetError);
+            return;
+        }
+
+        LoadOverrides(force: true);
+        var store = overrides!;
+        var key = CharacterKey(envelope.CharacterName, envelope.WorldName);
+        var existing = store.Overrides.FirstOrDefault(o =>
+            o.Target.Equals(envelope.Target, StringComparison.OrdinalIgnoreCase)
+            && CharacterKey(o.CharacterName, o.WorldName).Equals(key, StringComparison.OrdinalIgnoreCase));
+
+        if (envelope.ClearCharacterOverride)
+        {
+            if (existing == null)
+            {
+                FinalizeJob(envelope, inboxPath, "failed",
+                    "No character override is registered for that target and character.");
+                return;
+            }
+
+            var baseBytes = existing.BaseContentBase64 != null
+                ? Convert.FromBase64String(existing.BaseContentBase64)
+                : null;
+            store.Overrides.Remove(existing);
+            SaveOverrides();
+
+            // If the cleared character is the one logged in here, put the
+            // base config back right away.
+            if (baseBytes != null && IsCurrentCharacter(key))
+                EnqueueSwap(existing, targetPath, baseBytes, "base");
+
+            FinalizeJob(envelope, inboxPath, "override-cleared",
+                $"Character override for {envelope.CharacterName} ({envelope.WorldName}) on {envelope.Target} was removed.");
+            return;
+        }
+
+        byte[] contentBytes;
+        try
+        {
+            contentBytes = Convert.FromBase64String(envelope.ContentBase64 ?? string.Empty);
+            using var _ = JsonDocument.Parse(contentBytes);
+        }
+        catch (Exception ex)
+        {
+            FinalizeJob(envelope, inboxPath, "failed",
+                $"The override content is not valid base64 JSON: {ex.Message}");
+            return;
+        }
+
+        // Same stale-baseline guard as a normal apply: the base snapshot
+        // is taken from the current file, so refuse to register on top of
+        // a file that changed after Muse's snapshot.
+        if (!string.IsNullOrWhiteSpace(envelope.ExpectedSha256))
+        {
+            if (!File.Exists(targetPath)
+                || !Sha256Hex(File.ReadAllBytes(targetPath)).Equals(
+                    envelope.ExpectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                FinalizeJob(envelope, inboxPath, "aborted-stale",
+                    "The target file changed after Muse's snapshot (hash mismatch); the override was not registered.");
+                return;
+            }
+        }
+
+        var contentSha = Sha256Hex(contentBytes);
+        if (existing != null)
+        {
+            existing.PluginName = envelope.PluginName;
+            existing.PluginInternalName = envelope.PluginInternalName;
+            existing.Reload = envelope.Reload;
+            existing.ContentBase64 = Convert.ToBase64String(contentBytes);
+            existing.ContentSha256 = contentSha;
+            existing.RegisteredAt = DateTimeOffset.Now.ToString("o");
+        }
+        else
+        {
+            // The base (everyone-else) content is captured once per
+            // target: copied from a sibling override if one exists, else
+            // read from the file as it stands now.
+            var sibling = store.Overrides.FirstOrDefault(o =>
+                o.Target.Equals(envelope.Target, StringComparison.OrdinalIgnoreCase));
+            string? baseBase64;
+            string? baseSha;
+            if (sibling != null)
+            {
+                baseBase64 = sibling.BaseContentBase64;
+                baseSha = sibling.BaseSha256;
+            }
+            else if (File.Exists(targetPath))
+            {
+                var current = File.ReadAllBytes(targetPath);
+                baseBase64 = Convert.ToBase64String(current);
+                baseSha = Sha256Hex(current);
+            }
+            else
+            {
+                baseBase64 = null;
+                baseSha = null;
+            }
+
+            existing = new CharacterConfigOverride
+            {
+                Id = envelope.Id,
+                Target = envelope.Target ?? string.Empty,
+                PluginName = envelope.PluginName,
+                PluginInternalName = envelope.PluginInternalName,
+                Reload = envelope.Reload,
+                CharacterName = envelope.CharacterName,
+                WorldName = envelope.WorldName,
+                ContentBase64 = Convert.ToBase64String(contentBytes),
+                ContentSha256 = contentSha,
+                BaseContentBase64 = baseBase64,
+                BaseSha256 = baseSha,
+                RegisteredAt = DateTimeOffset.Now.ToString("o"),
+            };
+            store.Overrides.Add(existing);
+        }
+
+        SaveOverrides();
+
+        // If that character is logged in on this client right now, apply
+        // immediately; otherwise the swap happens when they log in.
+        if (IsCurrentCharacter(key))
+            EnqueueSwap(existing, targetPath, contentBytes, "apply");
+
+        FinalizeJob(envelope, inboxPath, "override-registered",
+            $"Character override registered for {envelope.CharacterName} ({envelope.WorldName}) on {envelope.Target}. "
+            + "It applies while that character is logged in; other characters keep the base config.");
+    }
+
+    private bool IsCurrentCharacter(string key)
+    {
+        if (characterProvider == null)
+            return false;
+        var (name, world, _) = characterProvider();
+        return !string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(world)
+            && CharacterKey(name, world).Equals(key, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string CharacterKey(string name, string world) => $"{name}@{world}";
+
+    private void EvaluateCharacterOverrides()
+    {
+        if (characterProvider == null)
+            return;
+
+        LoadOverrides();
+        if (overrides == null || overrides.Overrides.Count == 0)
+            return;
+
+        var (characterName, worldName, isBusy) = characterProvider();
+        if (string.IsNullOrWhiteSpace(characterName) || string.IsNullOrWhiteSpace(worldName))
+        {
+            pendingCharacterKey = null;
+            return;
+        }
+
+        var key = CharacterKey(characterName, worldName);
+        if (!key.Equals(pendingCharacterKey, StringComparison.OrdinalIgnoreCase))
+        {
+            pendingCharacterKey = key;
+            pendingCharacterSinceUtc = DateTime.UtcNow;
+            return;
+        }
+
+        // Wait until the login has settled, and never swap mid-combat or
+        // mid-zoning: the target plugin is about to be reloaded.
+        if (isBusy || DateTime.UtcNow - pendingCharacterSinceUtc < CharacterStableDelay)
+            return;
+
+        if (key.Equals(evaluatedCharacterKey, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        foreach (var targetGroup in overrides.Overrides.GroupBy(
+                     o => o.Target, StringComparer.OrdinalIgnoreCase))
+        {
+            var targetPath = ResolveTargetPath(targetGroup.Key, out _);
+            if (targetPath == null || !File.Exists(targetPath))
+                continue;
+
+            var mine = targetGroup.FirstOrDefault(o =>
+                CharacterKey(o.CharacterName, o.WorldName).Equals(key, StringComparison.OrdinalIgnoreCase));
+
+            byte[] desiredBytes;
+            string desiredHash;
+            CharacterConfigOverride source;
+            string suffix;
+            if (mine != null)
+            {
+                desiredBytes = Convert.FromBase64String(mine.ContentBase64);
+                desiredHash = mine.ContentSha256;
+                source = mine;
+                suffix = "apply";
+            }
+            else
+            {
+                source = targetGroup.First();
+                if (source.BaseContentBase64 == null || source.BaseSha256 == null)
+                    continue;
+                desiredBytes = Convert.FromBase64String(source.BaseContentBase64);
+                desiredHash = source.BaseSha256;
+                suffix = "base";
+            }
+
+            var currentHash = Sha256Hex(File.ReadAllBytes(targetPath));
+            if (currentHash.Equals(desiredHash, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // Swap only away from a known state (the base or one of the
+            // registered overrides for this target). Anything else means
+            // the config was changed in game meanwhile; leave it alone
+            // instead of overwriting the user's change.
+            var known = targetGroup.Any(o =>
+                currentHash.Equals(o.ContentSha256, StringComparison.OrdinalIgnoreCase)
+                || (o.BaseSha256 != null
+                    && currentHash.Equals(o.BaseSha256, StringComparison.OrdinalIgnoreCase)));
+            if (!known)
+            {
+                Plugin.Log.Warning(
+                    "Config sync: {Target} holds unknown content; skipping the character override swap.",
+                    targetGroup.Key);
+                continue;
+            }
+
+            EnqueueSwap(source, targetPath, desiredBytes, suffix);
+        }
+
+        evaluatedCharacterKey = key;
+    }
+
+    private void EnqueueSwap(CharacterConfigOverride source, string targetPath, byte[] contentBytes, string suffix)
+    {
+        var swapEnvelope = new ConfigRequestEnvelope
+        {
+            Id = $"swap-{source.Id}-{suffix}-{DateTime.Now:yyyyMMddHHmmss}",
+            Target = source.Target,
+            PluginName = source.PluginName,
+            PluginInternalName = source.PluginInternalName,
+            Reload = source.Reload,
+        };
+        pendingSwaps.Enqueue(new PendingSwap
+        {
+            Envelope = swapEnvelope,
+            TargetPath = targetPath,
+            ContentBytes = contentBytes,
+        });
+    }
+
+    private void StartSwapJob(PendingSwap swap)
+    {
+        var envelope = swap.Envelope;
+        var writtenSha = Sha256Hex(swap.ContentBytes);
+
+        if (File.Exists(swap.TargetPath)
+            && Sha256Hex(File.ReadAllBytes(swap.TargetPath)).Equals(writtenSha, StringComparison.OrdinalIgnoreCase))
+        {
+            UpsertResult(envelope.Id, envelope.Target, envelope.PluginName, "applied",
+                "The character-scoped config was already in place; nothing to swap.");
+            return;
+        }
+
+        UpsertResult(envelope.Id, envelope.Target, envelope.PluginName, "processing",
+            "Applying the character-scoped config for the currently logged-in character.");
+
+        if (File.Exists(swap.TargetPath))
+            BackupCurrentFile(envelope.Target, swap.TargetPath);
+
+        var job = new ActiveJob
+        {
+            Envelope = envelope,
+            InboxPath = string.Empty,
+            TargetPath = swap.TargetPath,
+            ContentBytes = swap.ContentBytes,
+            WrittenSha256 = writtenSha,
+        };
+
+        job.MatchedPlugin = FindTargetPlugin(envelope);
+        if (job.MatchedPlugin != null
+            && job.MatchedPlugin.InternalName.Equals("MuseStatusExporter", StringComparison.OrdinalIgnoreCase))
+        {
+            FinalizeJob(envelope, string.Empty, "failed",
+                "Refusing to reload Muse Status Exporter itself.");
+            return;
+        }
+
+        job.ReloadLive = envelope.Reload && job.MatchedPlugin is { IsLoaded: true };
+        job.Step = job.ReloadLive ? JobStep.Disable : JobStep.Write;
+        job.StepReadyUtc = DateTime.UtcNow;
+        activeJob = job;
+    }
+
+    // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
 
@@ -669,6 +1066,13 @@ internal sealed class ConfigSyncProcessor
         Verify,
     }
 
+    private sealed class PendingSwap
+    {
+        public required ConfigRequestEnvelope Envelope { get; init; }
+        public required string TargetPath { get; init; }
+        public required byte[] ContentBytes { get; init; }
+    }
+
     private sealed class ActiveJob
     {
         public required ConfigRequestEnvelope Envelope { get; init; }
@@ -699,6 +1103,44 @@ public sealed class ConfigRequestEnvelope
     public bool Reload { get; set; }
     public string? ExpectedSha256 { get; set; }
     public string ContentBase64 { get; set; } = string.Empty;
+
+    // Character-scoped override (v1.30.0): when CharacterName and
+    // WorldName are set, this envelope registers (or, with
+    // ClearCharacterOverride, removes) a per-character override for the
+    // target instead of replacing the file immediately.
+    public string? CharacterName { get; set; }
+    public string? WorldName { get; set; }
+    public bool ClearCharacterOverride { get; set; }
+}
+
+/// <summary>
+/// One registered character-scoped override, persisted in
+/// "config-character-overrides.json" inside this plugin's config folder.
+/// The base content is the target file as it was when the first override
+/// for that target was registered; every override for the same target
+/// carries the same base.
+/// </summary>
+public sealed class CharacterConfigOverride
+{
+    public string Id { get; set; } = string.Empty;
+    public string Target { get; set; } = string.Empty;
+    public string? PluginName { get; set; }
+    public string? PluginInternalName { get; set; }
+    public bool Reload { get; set; } = true;
+    public string CharacterName { get; set; } = string.Empty;
+    public string WorldName { get; set; } = string.Empty;
+    public string ContentBase64 { get; set; } = string.Empty;
+    public string ContentSha256 { get; set; } = string.Empty;
+    public string? BaseContentBase64 { get; set; }
+    public string? BaseSha256 { get; set; }
+    public string RegisteredAt { get; set; } = string.Empty;
+}
+
+/// <summary>The persisted set of character-scoped overrides.</summary>
+public sealed class ConfigOverridesFile
+{
+    public string UpdatedAt { get; set; } = string.Empty;
+    public List<CharacterConfigOverride> Overrides { get; set; } = [];
 }
 
 /// <summary>The results file uploaded back to Muse.</summary>

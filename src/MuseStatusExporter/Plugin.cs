@@ -532,7 +532,7 @@ public sealed class Plugin : IDalamudPlugin
     public Plugin()
     {
         configDirectory = PluginInterface.GetPluginConfigDirectory();
-        configSync = new ConfigSyncProcessor(configDirectory);
+        configSync = new ConfigSyncProcessor(configDirectory, GetCurrentCharacterState);
 
         configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
         configWindow = new ConfigWindow(configuration);
@@ -580,6 +580,23 @@ public sealed class Plugin : IDalamudPlugin
             loginSummaryPending = true;
             loginSummaryRequestedUtc = DateTime.UtcNow;
         }
+    }
+
+    /// <summary>
+    /// The character this client is currently logged in as, for the config
+    /// downlink's character-scoped overrides (v1.30.0). "Busy" defers a
+    /// config swap while in combat or zoning.
+    /// </summary>
+    private (string? CharacterName, string? WorldName, bool IsBusy) GetCurrentCharacterState()
+    {
+        var player = ObjectTable.LocalPlayer;
+        if (player == null)
+            return (null, null, false);
+
+        var world = DalamudPlayerState.CurrentWorld.ValueNullable;
+        var worldName = world?.Name.ExtractText() ?? ResolveWorldName(player.HomeWorld.RowId);
+        var busy = Condition[ConditionFlag.InCombat] || Condition[ConditionFlag.BetweenAreas];
+        return (player.Name.TextValue, worldName, busy);
     }
 
     private unsafe void SetupAchievementProgressHook()
