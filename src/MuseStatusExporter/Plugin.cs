@@ -464,6 +464,13 @@ public sealed class Plugin : IDalamudPlugin
 
     private Hook<PlacardSaleInfoDelegate>? placardSaleInfoHook;
     private readonly object lotteryLock = new();
+
+    // Placard-triggered export (v1.32.0). The hook runs on the game's
+    // thread, so it only raises the flag; the framework tick performs
+    // the export. lastPlacardExportUtc debounces rapid repeated
+    // observations to at most one forced write per 30 seconds.
+    private volatile bool placardExportPending;
+    private DateTime lastPlacardExportUtc = DateTime.MinValue;
     private readonly object detailDumpLock = new();
     private DateTime lastDetailDumpCheckUtc = DateTime.MinValue;
 
@@ -746,6 +753,16 @@ public sealed class Plugin : IDalamudPlugin
             while (list.Count > 50)
                 list.RemoveAt(0);
             configuration.Save();
+
+            // v1.32.0: a new or changed observation must reach the status
+            // file right away. Until now the observation only sat in the
+            // config store until the next periodic export, so logging out
+            // right after viewing a placard lost it (the workaround was
+            // running /mstatus first). The flag is consumed on the next
+            // framework tick, which runs the same forced export /mstatus
+            // uses. Unchanged observations return early above and never
+            // raise the flag.
+            placardExportPending = true;
         }
     }
 
@@ -1015,6 +1032,20 @@ public sealed class Plugin : IDalamudPlugin
         {
             lastWrathGuardUtc = now;
             wrathGuard.Tick();
+        }
+
+        // Export immediately after a placard observation (v1.32.0): the
+        // same forced export /mstatus runs, so the observation is in the
+        // status file (and therefore the uploader's sync) even if the
+        // user logs out right after viewing the placard. At most one
+        // forced write per 30 seconds; extra observations inside the
+        // window are still written by the regular 10-second check below
+        // whenever the payload changed.
+        if (placardExportPending)
+        {
+            placardExportPending = false;
+            if (now - lastPlacardExportUtc >= TimeSpan.FromSeconds(30) && TryExport(force: true))
+                lastPlacardExportUtc = now;
         }
 
         // Poll the summoned retainer's market listings once a second
