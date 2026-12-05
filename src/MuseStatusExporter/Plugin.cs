@@ -3830,7 +3830,7 @@ public sealed class Plugin : IDalamudPlugin
                 probe.Supply.Add(new SupplyItemEntry
                 {
                     ItemId = item.ItemId,
-                    Name = item.ItemName.ToString(),
+                    Name = ResolveItem(item.ItemId).Name ?? string.Empty,
                     NumRequested = item.NumRequested,
                 });
             }
@@ -3845,7 +3845,7 @@ public sealed class Plugin : IDalamudPlugin
                 probe.Provisioning.Add(new SupplyItemEntry
                 {
                     ItemId = item.ItemId,
-                    Name = item.ItemName.ToString(),
+                    Name = ResolveItem(item.ItemId).Name ?? string.Empty,
                     NumRequested = item.NumRequested,
                 });
             }
@@ -3865,7 +3865,7 @@ public sealed class Plugin : IDalamudPlugin
                 {
                     Position = item.Position,
                     ItemId = item.ItemId,
-                    Name = item.ItemName.ToString(),
+                    Name = ResolveItem(item.ItemId).Name ?? string.Empty,
                     NumRequested = item.NumRequested,
                     NumPossessed = item.NumPossessed,
                 });
@@ -4736,7 +4736,7 @@ public sealed class Plugin : IDalamudPlugin
                 result.Supply.Add(new SupplyItemEntry
                 {
                     ItemId = item.ItemId,
-                    Name = item.ItemName.ToString(),
+                    Name = ResolveItem(item.ItemId).Name ?? string.Empty,
                     NumRequested = item.NumRequested,
                 });
             }
@@ -4751,7 +4751,7 @@ public sealed class Plugin : IDalamudPlugin
                 result.Provisioning.Add(new SupplyItemEntry
                 {
                     ItemId = item.ItemId,
-                    Name = item.ItemName.ToString(),
+                    Name = ResolveItem(item.ItemId).Name ?? string.Empty,
                     NumRequested = item.NumRequested,
                 });
             }
@@ -4760,7 +4760,9 @@ public sealed class Plugin : IDalamudPlugin
         // Store 2 (v1.6.2): the delivery window's own item array
         // (GrandCompanyItem entries). Used only when store 1 is empty, so
         // the two stores never mix; the whole array is one window's list.
+        var gcWindow = GameGui.GetAddonByName(GcSupplyAddonName);
         if (result.Supply.Count == 0 && result.Provisioning.Count == 0
+            && !gcWindow.IsNull && gcWindow.IsVisible
             && agent->ItemArray != null && agent->NumItems > 0)
         {
             var count = Math.Min(agent->NumItems, 64);
@@ -4773,7 +4775,7 @@ public sealed class Plugin : IDalamudPlugin
                 result.Supply.Add(new SupplyItemEntry
                 {
                     ItemId = item.ItemId,
-                    Name = item.ItemName.ToString(),
+                    Name = ResolveItem(item.ItemId).Name ?? string.Empty,
                     NumRequested = item.NumRequested,
                 });
             }
