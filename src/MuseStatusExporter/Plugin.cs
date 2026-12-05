@@ -33,8 +33,6 @@ using Lumina.Excel.Sheets;
 // requests), not the Lumina sheet of the same name.
 using Achievement = FFXIVClientStructs.FFXIV.Client.Game.UI.Achievement;
 
-// The number array behind the Buddy window (current / max EXP display).
-
 namespace MuseStatusExporter;
 
 /// <summary>
@@ -776,6 +774,9 @@ public sealed class Plugin : IDalamudPlugin
         AddonLifecycle.UnregisterListener(AddonEvent.PostSetup, ContentsInfoDetailAddonName, OnGcWindowEvent);
         AddonLifecycle.UnregisterListener(AddonEvent.PostRefresh, ContentsInfoDetailAddonName, OnGcWindowEvent);
         AddonLifecycle.UnregisterListener(AddonEvent.PostUpdate, ContentsInfoDetailAddonName, OnGcWindowEvent);
+        AddonLifecycle.UnregisterListener(AddonEvent.PostSetup, ContentsInfoAddonName, OnContentsInfoEvent);
+        AddonLifecycle.UnregisterListener(AddonEvent.PostRefresh, ContentsInfoAddonName, OnContentsInfoEvent);
+        AddonLifecycle.UnregisterListener(AddonEvent.PostUpdate, ContentsInfoAddonName, OnContentsInfoEvent);
         ChatGui.ChatMessage -= OnChatMessage;
         ClientState.Logout -= OnLogout;
         ClientState.Login -= OnLogin;
@@ -1465,6 +1466,9 @@ public sealed class Plugin : IDalamudPlugin
             var world = ResolveWorldName(player.HomeWorld.RowId);
 
             var stage = AtkStage.Instance();
+            if (stage == null || stage->RaptureAtkUnitManager == null)
+                return;
+
             var allUnits = stage->RaptureAtkUnitManager->AtkUnitManager.AllLoadedUnitsList;
 
             var scanned = 0;
