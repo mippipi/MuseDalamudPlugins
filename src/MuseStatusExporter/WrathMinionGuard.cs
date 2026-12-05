@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Ipc.Exceptions;
@@ -29,6 +30,13 @@ namespace MuseStatusExporter;
 /// the status snapshot (MinionModules) so the detection can be verified
 /// against the real machine.
 ///
+/// v1.33.0 diagnostic: on the real machine the guard never matched even
+/// with Minion attached, so the snapshot now also exports every process
+/// module name (ProcessModules) and the last module-enumeration error
+/// (MinionModuleScanError, null on success). That distinguishes "the
+/// enumeration works but no module name contains 'minion'" from "the
+/// enumeration itself is failing".
+///
 /// If the user turns auto-rotation back on by hand while the lease is
 /// held (Wrath lets the user override a lease), the guard treats that
 /// as a deliberate override: it releases its claim and stays out of the
@@ -50,6 +58,8 @@ internal sealed class WrathMinionGuard : IDisposable
     private bool suppressedUntilDutyEnd;
     private DateTime lastModuleScanUtc = DateTime.MinValue;
     private List<string> minionModules = [];
+    private List<string> allModules = [];
+    private string? moduleScanError;
     private bool ipcUnavailableLogged;
 
     public WrathMinionGuard(Func<bool> isEnabled)
@@ -68,6 +78,28 @@ internal sealed class WrathMinionGuard : IDisposable
 
     /// <summary>The module names that matched at the last scan (for verification).</summary>
     public IReadOnlyList<string> MinionModuleNames => minionModules;
+
+    /// <summary>
+    /// All process module names seen at the last scan, sorted and
+    /// de-duplicated (v1.33.0 diagnostic). Used to identify the module
+    /// name FFXIVMinion actually injects under, in case it does not
+    /// contain "minion".
+    /// </summary>
+    public IReadOnlyList<string> AllModuleNames => allModules;
+
+    /// <summary>
+    /// The error from the last module enumeration, or null when the
+    /// enumeration succeeded (v1.33.0 diagnostic). Lets an export show
+    /// whether enumeration itself is failing, as opposed to succeeding
+    /// with no "minion" module present.
+    /// </summary>
+    public string? ModuleScanError => moduleScanError;
+
+    /// <summary>
+    /// Runs the throttled module scan now, so an export taken right
+    /// after this call reflects the latest scan result.
+    /// </summary>
+    public void RefreshModuleScan() => ScanModulesThrottled();
 
     /// <summary>Whether this guard is currently forcing auto-rotation off via its lease.</summary>
     public bool Holding => holding;
@@ -143,19 +175,26 @@ internal sealed class WrathMinionGuard : IDisposable
         try
         {
             var names = new List<string>();
+            var matched = new List<string>();
             foreach (ProcessModule module in Process.GetCurrentProcess().Modules)
             {
+                names.Add(module.ModuleName);
                 if (module.ModuleName.Contains("minion", StringComparison.OrdinalIgnoreCase))
-                    names.Add(module.ModuleName);
+                    matched.Add(module.ModuleName);
             }
 
-            if (names.Count > 0 && minionModules.Count == 0)
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            allModules = names.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            moduleScanError = null;
+
+            if (matched.Count > 0 && minionModules.Count == 0)
                 Plugin.Log.Info("FFXIVMinion detected in this client (modules: {Modules}).",
-                    string.Join(", ", names));
-            minionModules = names;
+                    string.Join(", ", matched));
+            minionModules = matched;
         }
         catch (Exception ex)
         {
+            moduleScanError = $"{ex.GetType().Name}: {ex.Message}";
             Plugin.Log.Warning(ex, "Failed to enumerate process modules for Minion detection.");
         }
     }

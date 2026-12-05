@@ -2517,6 +2517,10 @@ public sealed class Plugin : IDalamudPlugin
         if (playerState == null)
             return null;
 
+        // Refresh the module scan so the Minion diagnostic fields below
+        // reflect the latest scan at export time (v1.33.0).
+        wrathGuard.RefreshModuleScan();
+
         var snapshot = new Snapshot
         {
             Character = player.Name.TextValue,
@@ -2525,6 +2529,8 @@ public sealed class Plugin : IDalamudPlugin
             MinionAttached = wrathGuard.MinionAttached,
             MinionModules = wrathGuard.MinionModuleNames.ToList(),
             WrathAutoRotationHeld = wrathGuard.Holding,
+            ProcessModules = wrathGuard.AllModuleNames.ToList(),
+            MinionModuleScanError = wrathGuard.ModuleScanError,
         };
 
         // ---- Job / class levels -------------------------------------------
@@ -5602,6 +5608,12 @@ public sealed class Plugin : IDalamudPlugin
 
         /// <summary>Whether the Wrath guard is currently holding Wrath Combo's auto-rotation off via its IPC lease (v1.31.0).</summary>
         public bool WrathAutoRotationHeld { get; set; }
+
+        /// <summary>All process module names in this client, sorted and de-duplicated (v1.33.0 diagnostic for the Minion detection).</summary>
+        public List<string> ProcessModules { get; set; } = [];
+
+        /// <summary>The last process-module enumeration error, or null when enumeration succeeded (v1.33.0 diagnostic).</summary>
+        public string? MinionModuleScanError { get; set; }
         public MainScenarioData? MainScenario { get; set; }
         public List<FateProgressZoneEntry> FateProgress { get; set; } = [];
         public QuestProgressData? QuestProgress { get; set; }
