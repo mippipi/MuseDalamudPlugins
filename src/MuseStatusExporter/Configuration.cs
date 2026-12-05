@@ -42,6 +42,9 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Apply plugin configuration files sent by Muse (config-inbox).</summary>
     public bool ConfigDownlink { get; set; } = true;
 
+    /// <summary>Move Dalamud troubleshooting packs (*.tspack) found in the XIVLauncher folder into the tspack-outbox folder, so the uploader sends them to Muse for crash analysis and deletes the local copy after a successful upload (v1.35.0).</summary>
+    public bool AutoUploadTspack { get; set; } = true;
+
     /// <summary>Keep the Halone Earring equipped while leveling a battle job.</summary>
     public bool AutoEquipHaloneEarring { get; set; } = true;
 

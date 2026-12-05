@@ -6,7 +6,7 @@ PowerShell 版アップローダーとコレクター（Collect-DalamudConfig.ps
 
 ### 動作
 
-- **送信サイクル（5分ごと）**: プラグインが出力したキャラ別ステータス JSON、テル記録、設定適用結果を Google Drive の `to_muse` フォルダへアップロードし、設定リクエスト（`ffxiv-config-requests.json`）をプラグインの `config-inbox` へ配信します。
+- **送信サイクル（5分ごと）**: プラグインが出力したキャラ別ステータス JSON、テル記録、設定適用結果を Google Drive の `to_muse` フォルダへアップロードし、設定リクエスト（`ffxiv-config-requests.json`）をプラグインの `config-inbox` へ配信します。プラグインが `tspack-outbox` へ移動した .tspack ファイルもアップロードし、成功後にPC上から削除します。
 - **収集サイクル（1時間ごと）**: Dalamud プラグイン設定の軽量スナップショットを作成します（ルート直下の JSON＋AutoDuty の JSON＋Dalamud ログ末尾20,000行、マスク済み）。zip 名は `FF14-pluginConfigs-<日時>.zip` で、過去分は収集先の `OLD` フォルダへ移動し30日保持します。フル共有 zip は廃止しました。
 - **自動アップデート（24時間ごと＋起動時）**: このリポジトリの `uploader-app/version.json` を確認し、新しい版があればダウンロードして SHA-256 を照合し、自分自身を入れ替えて再起動します。
 
@@ -35,7 +35,7 @@ The successor to the PowerShell uploader and the collector (Collect-DalamudConfi
 
 ### What it does
 
-- **Sync cycle (every 5 minutes)**: uploads the plugin's per-character status JSON files, tell records and config-application results to the `to_muse` folder on Google Drive, and delivers config requests (`ffxiv-config-requests.json`) into the plugin's `config-inbox`.
+- **Sync cycle (every 5 minutes)**: uploads the plugin's per-character status JSON files, tell records and config-application results to the `to_muse` folder on Google Drive, and delivers config requests (`ffxiv-config-requests.json`) into the plugin's `config-inbox`. It also uploads .tspack files the plugin moves into `tspack-outbox` and deletes the local copy after a successful upload.
 - **Collect cycle (every hour)**: builds a light snapshot of the Dalamud plugin configs (root-level JSON files + AutoDuty JSON files + the last 20,000 lines of the Dalamud log, masked). The zip is named `FF14-pluginConfigs-<timestamp>.zip`; older outputs rotate into an `OLD` folder with 30-day retention. The full-share zip was retired.
 - **Auto-update (daily + at startup)**: checks `uploader-app/version.json` in this repository; when a newer version exists it downloads the package, verifies its SHA-256, replaces itself and restarts.
 

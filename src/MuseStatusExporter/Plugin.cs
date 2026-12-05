@@ -482,6 +482,7 @@ public sealed class Plugin : IDalamudPlugin
     // Config downlink (v1.8.0): applies configuration files sent by Muse.
     private readonly ConfigSyncProcessor configSync;
     private DateTime lastConfigSyncUtc = DateTime.MinValue;
+    private DateTime lastTspackScanUtc = DateTime.MinValue;
 
     // ---- Feature settings (v1.10.0) -----------------------------------------
     private readonly Configuration configuration;
@@ -1019,6 +1020,15 @@ public sealed class Plugin : IDalamudPlugin
         {
             lastConfigSyncUtc = now;
             configSync.Tick();
+        }
+
+        // Collect Dalamud troubleshooting packs for crash analysis
+        // (v1.35.0): scan on the first framework update after load and
+        // then every five minutes.
+        if (configuration.AutoUploadTspack && now - lastTspackScanUtc >= TimeSpan.FromMinutes(5))
+        {
+            lastTspackScanUtc = now;
+            CollectTspackFiles();
         }
 
         // Export immediately after a placard observation (v1.32.0): the
@@ -2495,6 +2505,62 @@ public sealed class Plugin : IDalamudPlugin
         var chars = value.Where(c => char.IsLetterOrDigit(c) || c is '-' or '_').ToArray();
         var result = new string(chars);
         return result.Length == 0 ? "unknown" : result;
+    }
+
+    /// <summary>
+    /// Moves Dalamud troubleshooting packs (*.tspack) from the XIVLauncher
+    /// folder into the tspack-outbox folder inside this plugin's config
+    /// directory (v1.35.0). The uploader app sends them to Muse for crash
+    /// analysis and deletes the local copy after a successful upload, so
+    /// moving a pack here is what removes it from its original location.
+    /// Files written within the last minute are left alone (they may still
+    /// be generated), and oversized files are skipped.
+    /// </summary>
+    private void CollectTspackFiles()
+    {
+        try
+        {
+            // configDirectory is ...\XIVLauncher\pluginConfigs\MuseStatusExporter
+            var xivLauncherDir = Directory.GetParent(configDirectory)?.Parent?.FullName;
+            if (xivLauncherDir == null || !Directory.Exists(xivLauncherDir))
+                return;
+
+            var outboxDir = Path.Combine(configDirectory, "tspack-outbox");
+            foreach (var path in Directory.GetFiles(xivLauncherDir, "*.tspack"))
+            {
+                try
+                {
+                    var info = new FileInfo(path);
+                    if (DateTime.UtcNow - info.LastWriteTimeUtc < TimeSpan.FromMinutes(1))
+                        continue;
+                    if (info.Length > 100L * 1024 * 1024)
+                    {
+                        Log.Warning($"Skipping oversized troubleshooting pack: {info.Name} ({info.Length} bytes)");
+                        continue;
+                    }
+
+                    Directory.CreateDirectory(outboxDir);
+                    var destName = "ffxiv-tspack-" + info.Name;
+                    var destPath = Path.Combine(outboxDir, destName);
+                    if (File.Exists(destPath))
+                    {
+                        var stamp = DateTime.Now.ToString("yyyyMMddHHmmss");
+                        destPath = Path.Combine(outboxDir,
+                            Path.GetFileNameWithoutExtension(destName) + "-" + stamp + info.Extension);
+                    }
+                    File.Move(path, destPath);
+                    Log.Information($"Moved troubleshooting pack to the outbox for upload: {info.Name}");
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex, $"Failed to collect troubleshooting pack: {path}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to scan for troubleshooting packs.");
+        }
     }
 
     private unsafe Snapshot? BuildSnapshot()

@@ -143,7 +143,7 @@ public sealed class SyncService
     // ------------------------------------------------------------------
     // ファイルのアップロード
     // ------------------------------------------------------------------
-    private async Task UploadOneFileAsync(string localPath, string remoteName, string contentType, bool skipIfExists)
+    private async Task<bool> UploadOneFileAsync(string localPath, string remoteName, string contentType, bool skipIfExists)
     {
         var existing = await drive.ListFilesAsync($"name = '{remoteName}' and trashed = false", 1, "modifiedTime desc");
         var bytes = await File.ReadAllBytesAsync(localPath);
@@ -160,12 +160,13 @@ public sealed class SyncService
                 log.Write($"アップロード完了（更新）: {remoteName} id={fileId}");
             }
             await EnsureInFolderAsync(fileId);
-            return;
+            return true;
         }
 
         var parents = toMuseFolderId != null ? new[] { toMuseFolderId } : null;
         var newId = await drive.CreateMultipartAsync(remoteName, contentType, parents, bytes);
         log.Write($"アップロード完了（新規作成）: {remoteName} id={newId}");
+        return true;
     }
 
     private async Task UploadFilesAsync()
@@ -199,7 +200,14 @@ public sealed class SyncService
             }
         }
 
-        if (targets.Count == 0 && configZip == null) return;
+        // トラブルシューティングパック（プラグインが tspack-outbox へ移動したもの）。
+        // アップロード成功後に PC 上のファイルを削除する。
+        var tspackDir = Path.Combine(settings.PluginDir, "tspack-outbox");
+        var tspacks = Directory.Exists(tspackDir)
+            ? new DirectoryInfo(tspackDir).GetFiles("ffxiv-tspack-*.tspack").OrderBy(f => f.Name).ToList()
+            : new List<FileInfo>();
+
+        if (targets.Count == 0 && configZip == null && tspacks.Count == 0) return;
 
         foreach (var file in targets)
         {
@@ -208,6 +216,21 @@ public sealed class SyncService
         if (configZip != null)
         {
             await UploadOneFileAsync(configZip.FullName, configZip.Name, "application/zip", skipIfExists: true);
+        }
+        foreach (var tspack in tspacks)
+        {
+            try
+            {
+                if (await UploadOneFileAsync(tspack.FullName, tspack.Name, "application/zip", skipIfExists: true))
+                {
+                    File.Delete(tspack.FullName);
+                    log.Write($"送信済みのため削除しました: {tspack.Name}");
+                }
+            }
+            catch (Exception ex)
+            {
+                log.Write($"トラブルシューティングパックの送信に失敗しました（次回再試行します）: {tspack.Name}: {ex.Message}");
+            }
         }
     }
 
