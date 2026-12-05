@@ -42,9 +42,6 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Apply plugin configuration files sent by Muse (config-inbox).</summary>
     public bool ConfigDownlink { get; set; } = true;
 
-    /// <summary>While FFXIVMinion is attached to this client and the player is inside an instanced duty (e.g. a Kitanoi Dungeon Framework run), hold Wrath Combo's auto-rotation off through Wrath's IPC lease — the mechanism Questionable uses (v1.31.0). The user's own Wrath settings are never modified; releasing the lease when the duty ends restores them.</summary>
-    public bool StopWrathAutoRotationDuringMinionDuty { get; set; } = true;
-
     /// <summary>Keep the Halone Earring equipped while leveling a battle job.</summary>
     public bool AutoEquipHaloneEarring { get; set; } = true;
 
