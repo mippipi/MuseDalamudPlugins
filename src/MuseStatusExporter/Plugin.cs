@@ -2520,13 +2520,20 @@ public sealed class Plugin : IDalamudPlugin
     {
         try
         {
-            // configDirectory is ...\XIVLauncher\pluginConfigs\MuseStatusExporter
+            // configDirectory is ...\XIVLauncher\pluginConfigs\MuseStatusExporter.
+            // The crash handler save dialog defaults to the Downloads
+            // folder, so scan both places (v1.35.1).
+            var scanDirs = new List<string>();
             var xivLauncherDir = Directory.GetParent(configDirectory)?.Parent?.FullName;
-            if (xivLauncherDir == null || !Directory.Exists(xivLauncherDir))
-                return;
+            if (xivLauncherDir != null)
+                scanDirs.Add(xivLauncherDir);
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(userProfile))
+                scanDirs.Add(Path.Combine(userProfile, "Downloads"));
 
             var outboxDir = Path.Combine(configDirectory, "tspack-outbox");
-            foreach (var path in Directory.GetFiles(xivLauncherDir, "*.tspack"))
+            foreach (var path in scanDirs.Where(Directory.Exists)
+                         .SelectMany(dir => Directory.GetFiles(dir, "*.tspack")))
             {
                 try
                 {
